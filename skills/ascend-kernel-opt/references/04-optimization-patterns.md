@@ -1,0 +1,125 @@
+# 04. Ascend 950PR 八大已验证核心优化范式（附代码骨架）
+
+> 以下 8 个范式均在 Ascend 950PR (`dav-3510`) 实机上反复验证并产出大幅加速（`1.3× ~ 17×`），覆盖 CC（纯 Cube）、CV（Cube+Vector 异构）与 VV（纯 Vector/SIMT）全类型算子。新算子可直接对号入座，避开上百版试错。
+
+---
+
+## 范式 1：FP16/BF16-Pair 残差拆分 Cube（解锁 FP32 矩阵乘 `5.3×–8×` 算力）
+
+### 适用场景
+- **Compute-Bound 的 FP32 矩阵乘 / 卷积**（如 `LinearCrossEntropy`、`LSTM`、`Conv3D`、高维投影 `iHC`）。
+- **不适用场景**：Vector 逐元素运算（Vector 上 FP16 仅比 FP32 快 `2×`，拆分反而更慢）或 Memory-Bound 小算子。
+
+### 核心数学与硬件原理
+950PR 上 FP16/BF16 Cube 峰值（`432.54 TFLOPS`）是原生 FP32 Cube（`27.03 TFLOPS`）的 **16 倍**，且 FP16/BF16 Cube 的累加器（L0C）本身就是 **FP32**！
+把 FP32 矩阵拆成高位半精度 + 低位残差半精度：
+- **仅拆单侧（如权重 `W` 是 FP32、输入 `X` 已是 BF16）**：
+  $$W = W_{\text{hi}} + W_{\text{lo}}, \qquad W_{\text{hi}} = \text{bf16}(W),\quad W_{\text{lo}} = \text{bf16}(W - \text{fp32}(W_{\text{hi}}))$$
+  将 `W_hi` 和 `W_lo` 沿 `N` 维拼成 `[2·N, K]`，只需 **1 次 Cube GEMM** 即可在 FP32 累加器里得到近似全 FP32 精度的 `X @ W_hi^T + X @ W_lo^T`（2× 矩阵规模换 16× 吞吐 → **净收益 ~8×**）！
+- **双侧均 FP32（`A, B` 都是 FP32）**：
+  $$A B \approx A_{\text{hi}} B_{\text{hi}} + A_{\text{hi}} B_{\text{lo}} + A_{\text{lo}} B_{\text{hi}}$$
+  省略二次微小项 $A_{\text{lo}} B_{\text{lo}}$（`< 1e-6`），3 次 FP16 Cube 换 16× 吞吐 → **净收益 ~5.3×**！
+- **安全护栏（宽指数回退）**：FP16 动态范围有限（最大 `65504`，最小正规数 `~6.1e-5`），在 pack 阶段顺手统计每行/每块 `absmax`，若检测到超大/超小宽指数样本（如 `absmax > 1e4` 或指数跨度过大），自动平滑回退到原生 FP32 路径保证 100% 精度！
+
+> 完整代码骨架见 [examples/fp16_pair_cube_matmul.cpp](../examples/fp16_pair_cube_matmul.cpp)。
+
+---
+
+## 范式 2：AVE SIMD 寄存器级融合（`AscendC::Reg` 消除 UB 反复往返）
+
+### 适用场景
+- 几乎所有 **AIV（Vector 核）热循环**（Post 更新、RMSNorm、Softmax、SwiGLU、Quant、激活门控）。
+
+### 为什么传统 AscendC 向量 API 慢？
+传统 `Cast(ub_f32, ub_bf16)` → `Axpy(ub_f32, ...)` → `Cast(ub_bf16, ub_f32)` → `Mul(ub_sq, ...)` 每一步都要把整块 14–28 KB 张量**写回 UB 再读出来**，既挤占 256 KB UB 空间，又打满 UB 读写端口。
+
+### 核心做法（`__simd_vf__` + `AscendC::Reg`）
+1. 用 `Reg::LoadAlign<bfloat16_t, DIST_UNPACK_B16>` 把 64 个 BF16 直接解包进向量寄存器；
+2. 寄存器内连做 `Reg::Cast<float, bfloat16_t, BF16_TO_F32>` → `Reg::Axpy` → `Reg::Cast<bfloat16_t, float, F32_TO_BF16>` → `Reg::Mula`（累积平方和）；
+3. 用 `Reg::StoreAlign<bfloat16_t, DIST_PACK_B32>` 一次性打包写回 UB。
+4. **零 `V_S` 停顿广播**：RMSNorm / Softmax 中用 `Reg::ReduceSum` → `Sqrt/Div` → **`Reg::Duplicate(vInvRms, invRms, all)`** 在 `PIPE_V` 内部把 0 号槽标量直接广播到全部 64 lane，**全程零 `V_S` 流水排空**！
+
+**实测收益**：在 iHC 算子上把 `aiv_vec_ratio` 从 `0.532` 压至 `0.293`，并省下 56 KB UB 用于双缓冲！
+> 完整代码骨架见 [examples/ave_simd_register_fusion.cpp](../examples/ave_simd_register_fusion.cpp)。
+
+---
+
+## 范式 3：6 指令精确 BF16 `tanh` / Soft-Clamp + 双流交错 ILP
+
+### 适用场景
+- 输出落回 `bfloat16`（7-bit 尾数，1 ULP = `2^-7 ≈ 0.0078`）的 `limit * tanh(x / limit)` 软截断或 `tanh/sigmoid` 激活。
+
+### 问题与突破
+通用 FP32 0.5-ULP `tanh` 通常写成「`Exp(-2|u|)` 分支 + 9 次泰勒多项式分支 + `And/Xor/Compare/Select`」，高达 **25 条向量指令**，在 Prefill 上直接把算子打成 `aiv_vec_ratio = 0.771` 的纯算力瓶颈！
+改为单分支恒等式：
+$$\text{limit} \cdot \tanh\!\left(\frac{x}{\text{limit}}\right) = \text{limit} + \frac{-2\cdot \text{limit}}{\exp\!\left(\min(2x/\text{limit},\; 18.0)\right) + 1}$$
+- **仅 6 条向量指令**（`Muls` → `Mins(18)` → `Exp` → `Adds(1)` → `Div(-2*limit, e)` → `Adds(limit)`）；
+- 在全部 **65,536 个 BF16 取值** 上对照 FP64 穷举验证：**0 个超差值**（`max_abs < 1e-6`）；
+- **双流交错（2-Stream Interleaving）**：同一份 `x` 加载转换 1 次服务 2 条流，交错发射 `Exp(e0)/Exp(e1)` 和 `Div(e0)/Div(e1)` 隐藏超越函数延迟，同时把 `MTE3` 写突发从 `14 KB` 翻倍到 **`28 KB` 连续乒乓写回**！
+- **实测收益**：iHC `clamp=8.0` `prefill_16k` 从 `3067 µs` 直降至 **`2217 µs`（`-28%`，相对 Eager `17.38×`）**！（注意：`fp32` 输出路径仍保留完整 0.5-ULP 双分支 `tanh`。）
+
+---
+
+## 范式 4：三阶段波次流水 + L2 容量精确锁定（128 MiB L2 红利）
+
+### 适用场景
+- 中大 Prefill 异构融合算子（如 `Post -> AIC GEMM -> Collapse/Norm` 或 `Producer -> Cube -> Consumer`）。
+
+### 核心要点
+1. **核对齐波次大小（`waveSize`）**：将 `waveSize` 对齐到物理 AIV 核数的整数倍（950PR 56 AIV 取 `8 × 56 = 448`；950DT 64 AIV 取 `7 × 64 = 448`），实现 100% 核负载均衡。
+2. **三阶段活数据严格锁在 `~75–96 MiB < 128 MiB L2`**：
+   - 第 `step` 波：`AIV Collapse(k-2) + AIV Post(k)` **并行于** `AIC Gemm(k-1)`；
+   - 此时 L2 中同时活跃 3 个波次的中间张量（`3 × 25 MB = 75 MB < 128 MB`），中间大张量 `next_residual` 写后即被 AIC 与 Collapse 从 L2 直接命中，避免回落 HBM！
+3. **双 Bank `mix_ws` + 大 `mTile=64, kSplits=4`**：
+   - 将 AIC 的 `mTile` 从 `16` 放大到 `64`（`fn_hilo` 读取次数直接砍 **4×**，`aic_mte2_ratio` 从 `0.613 → 0.302`），同时开 `kSplits = 4`（配对 2 个 ping-pong `mix_ws` bank）保证 28/32 个 AIC 核 100% 满载！
+4. **常驻参数区（`dynUBufSize = 240 KB`）**：
+   - 将 `norm_weight`、`scale`、`base` 等全局小参数在波次循环**之前**加载并常驻在 UB 高地址段（如 `208..237 KB`），消除每波次 `64×` 重复加载与类型转换。
+
+---
+
+## 范式 5：小 Shape 弃 Cube 改纯 AIV 2D UB 常驻（`Decode2D`）
+
+### 适用场景
+- Decode 阶段或小 Batch（`T ≤ 48`）、`OI` 低、存在多次跨核同步或碎块读写的融合算子。
+
+### 核心发现与设计
+- 在 950PR 上，1D 按特征维 `H` 切 56 核（如 `H=7168 / 56 = 128` 元素 = **`256 B`** 跨步读）会导致 HBM 突发严重退化（仅 `~145 GB/s`）！
+- 改为 **纯 `KERNEL_TYPE_AIV_ONLY` + 二维 `(tGroups × hSplits)` 切分**：
+  - `T = 16`（56 AIV）：选 **`4 × 14`**（每核连续 `width = 512` 元素 = **`1 KB` 突发**，100% 56 核满载）；
+  - `T = 32`（56 AIV）：选 **`8 × 7`**（每核连续 `width = 1024` 元素 = **`2 KB` 突发**，100% 56 核满载）；
+  - 950DT（64 AIV）自动选 **`4 × 16` / `8 × 8`**。
+- **中间张量全程驻留 UB 跨 `SyncAll<true>()`**：`next_residual` 留在 UB `0..128 KB`，`outF32` 留在 UB `128..192 KB`，**零 AIC 启动、零权重打包、零中间张量 GM 重读**！
+- **实测收益**：iHC `decode_16` 从 `28.76 → 13.76 µs`（**`2.09×`**），`decode_32` 从 `27.28 → 18.23 µs`（**`1.50×`**）。
+
+---
+
+## 范式 6：尾波拆流均衡（Stream-Balanced Split）与多波隐藏
+
+### 适用场景
+- 中小 Batch（如 `T = 64` 或 `T = 128` 落在 `56 AIV` 上非整除），导致最慢的少数核比平均核多做 1 倍工作。
+
+### 核心做法
+- **`T = 64`（`56 AIV`）**：原本 8 核做 2 token（8 条流）、48 核做 1 token（4 条流）；改为按 `T × n = 256` 条流均分给 56 核 → 每核最多 **5 条流**（最慢核立减 37.5%），局部 `sum_sq` 按 **32B 对齐步长（8 float）** 写出彻底杜绝跨核缓存行覆写！
+- **`T = 128`**：拆成 **2 波 `wave = 64`** 重叠流水，把 AIC GEMM 完全藏进 AIV Post/Collapse 背后。
+
+---
+
+## 范式 7：SIMT Warp 级路由与成对异步 Gather（稀疏/哈希/查表算子）
+
+### 适用场景
+- `EmbeddingHashTableLookupOrInsert`、`CategoricalEmbeddingBag` 等随机访存、空槽竞争或变长稀疏查表算子。
+
+### 核心要点
+1. **片上 Warp 级前缀最小下标归约**：先在单核/Warp 内合并同槽竞争，再发全局 `ATOM.G.MIN`，避免海量线程打爆同一个全局原子地址；单核内融通「路由 → 确定性 Knuth 初始化 → 搬运写回」消除多 kernel launch。
+2. **先压紧有效索引 + 双缓冲成对异步 DMA**：在 UB 内提前过滤 `padding_idx` / 无效键，把零散随机 `Gather` 组织成双缓冲成对异步 `MTE2`，让 Gather 等待时间与 `PIPE_V` 累加完全重叠（`CatBag` 隐藏集宽表提速 **`1.53×–2.02×`**）。
+
+---
+
+## 范式 8：分段并行前缀归约 + 状态寄存器锁死（递推/扫描算子）
+
+### 适用场景
+- `SelectiveScan`（Mamba SSM）、`Cumsum/Cummin` 等表面时间步串行、但递推运算满足结合律的算子。
+
+### 核心要点
+1. **绝不物化高维状态张量**：把 `N = 16` 维隐状态死死锁在向量寄存器中，每个时间步就地更新并立刻缩约输出，避免访存膨胀 `16×`。
+2. **Chunked Blelloch 并行前缀扫描**：仿射递推 $(a_2, b_2) \circ (a_1, b_1) = (a_2 a_1,\; a_2 b_1 + b_2)$ 满足结合律！将长序列 `L` 切分给全部 64 个 AIV 核并行扫描，仅对每个 chunk 末尾极小的 `(prod_dA, end_h)` 做跨核前缀合并再回传修补，彻底打破串行锁死。

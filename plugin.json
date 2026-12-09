@@ -1,0 +1,11 @@
+{
+  "name": "ascend-kernel-opt-skill",
+  "version": "1.0.0",
+  "description": "Two-layer open Ascend NPU (950PR / dav-3510) kernel optimization skill: language-agnostic hardware/Roofline/PMU methodology shared across AscendC, CCEC/LLVM, Triton-Ascend, NPU-IR, TileLang, and OpenTile.",
+  "author": "Ascend Kernel Optimization Contributors",
+  "repository": "https://github.com/1801ZDL/ascend-kernel-opt-skill",
+  "license": "Apache-2.0",
+  "skills": [
+    "skills/ascend-kernel-opt"
+  ]
+}

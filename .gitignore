@@ -1,0 +1,25 @@
+# Build artifacts
+build/
+*.o
+*.so
+*.a
+*.bin
+*.fatbin
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Profiling outputs
+prof_out/
+msprof_*/
+kernel_meta*/
+ascend_log/
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
