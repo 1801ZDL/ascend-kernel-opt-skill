@@ -6,6 +6,8 @@
 
 ## 1. 五步诊断漏斗
 
+第一次接触一个算子时，先按[快速迭代的方法](#3-按真实负载选择最快的迭代路径)选代表输入和计时口径。
+
 ```text
 Step 1: Roofline + 裸 memcpy 摸底 (5 分钟定大方向: Launch / Mem / Cube / Vec)
    │
@@ -25,10 +27,10 @@ Step 5: 同卡单变量 COLD 中位数 A/B 验证 + 精度/确定性回归 + 达
 ### Step 1：理论底线摸底
 - 先算待测 Shape 的 `FLOPs_semantic`、`Bytes_minimal`、`OI = FLOPs / Bytes`、`t_min = max(t_compute, t_memory)`（可直接跑 [check_roofline.py](../scripts/check_roofline.py)）。
 - 再用 [probe_hbm_ceiling.py](../scripts/probe_hbm_ceiling.py) 测一次当前卡的**裸 HBM `memcpy` 天花板**（950PR 28-AIC 卡典型值 `~1399 GB/s`，比标称 `1.60 TB/s` 更贴近真实物理底线）。
-- 立即做初筛：
-  - `t_min < 3 µs` → **Launch-Bound**，别卷主循环，先做融合、减 kernel 数、去 AIC 异构启动；
-  - `OI < OI_ridge` → **Memory-Bound**，目标把总 HBM 读写压到理论最小 1 遍并吃满突发带宽；
-  - `OI > OI_ridge` → **Compute-Bound**，目标吃满 Cube MAC（FP32 立即走 FP16-pair）或 Vector ALU。
+- 用理论底线提出首轮测量假设：
+  - `t_min` 接近同卡启动开销，实测时间线中 launch 或阶段间空档占比较大时，先试融合或减少启动；
+  - `OI < OI_ridge` 时，结合有效搬运量和冷热对照检查带宽、重复读写或短突发；
+  - `OI > OI_ridge` 时，检查实际 Cube 或 Vector 指令、活跃核数及供数情况，再选择计算侧改写。
 
 ### Step 2：采集硬件 `PipeUtilization`（抓头号罪犯）
 使用 [profile_pipe_utilization.py](../scripts/profile_pipe_utilization.py)（基于 `torch_npu.profiler` `AiCMetrics.PipeUtilization` + `ProfilerLevel.Level1`）解析 `kernel_details.csv`，重点盯紧 **7 个比率**：
@@ -81,3 +83,18 @@ Step 5: 同卡单变量 COLD 中位数 A/B 验证 + 精度/确定性回归 + 达
 | `aiv_scalar > 0.25` | **标量控制 / `V_S` 停顿** | 批量 64-lane 向量化；寄存器内 `Reg::Duplicate` 广播消 `GetValue` | iHC `aiv_scalar`: `0.35 → 0.11` |
 | 全管线 `< 0.45`，但整体仍慢 | **同步气泡 / 尾波负载不均** | `MTE2/V/MTE3` 三级乒乓重叠；按 stream/2D 切分拉平最慢核；减 `SyncAll` | iHC `decode_64` Stream-Post: `32.6 → 24.1 µs` |
 | 某版本大例快了但 `K > 28672` 精度挂 | **乒乓循环缺 `V_MTE2` 同步** | 查所有 `localIdx >= 2` 的 UB 加载前是否配对 `WaitFlag<V_MTE2>` | `aivPackFnHiLo` 缺 `V_MTE2` 在 `H=8192` 触发覆写 |
+
+## 3. 按真实负载选择最快的迭代路径
+
+1. **先给调用分组**
+   - **动作**　选高频输入、最影响耗时或吞吐的输入，以及分派边界输入。按 shape、dtype、stride、缓存状态和并行度分组，合并重合项。
+   - **判定**　缺少流量分布时，用目标范围内的小、中、大规模做对照。统一工作量、精度、布局和设备资源，以部署关注的指标验收。把入口所需的预处理、转换、拆分和归约计入端到端时间。
+2. **算清当前改动的收益上限**
+   - **动作**　沿时间线找决定最终写回的依赖链，用 PMU 核对算术、搬运、同步和最慢核。
+   - **判定**　可独立缩短的串行段若占总耗时 20%，耗时降到零也最多让整例缩时 20%。流水有重叠时，检查消费者和最终写回能否提前。上限低于目标时，转向减少阶段或中间落盘、增加复用或重划并行任务。
+3. **每轮用最小 A/B 区分一个原因**
+   - **动作**　写明假设、最小改动、预期变化和转向条件。在少量代表输入上同卡交错复测。例如只移一个缓冲槽的预取，检查 MTE2 及其消费者是否提前。
+   - **判定**　预期变化未出现，先查分派与实际指令。变化已出现而整例收益仍处于测量波动内，重查尾波、写回或资源反压。
+4. **把实测收益扩到真实覆盖**
+   - **动作**　整例收益超出重复测量波动后，补分派边界、尾块、非连续和数值边界，复验精度及确定性。通过正常入口按部署缓存和并发条件测量，大张量保留冷热对照。
+   - **反例**　同一调度在不同组稳定出现快慢反转时，验证分组分派的收益和额外开销。生产 BF16 iHC 的短序列走纯 AIV，长序列走 Cube 与 L2 分波。 [iHC 生产负载案例](./06-case-studies.md)

@@ -2,6 +2,10 @@
 
 All notable changes to `ascend-kernel-opt-skill` will be documented in this file.
 
+## [Unreleased]
+
+- Documented workload-driven kernel iteration, critical-path experiment selection, and verified CCEC bitcode replay and wheel ELF inspection commands.
+
 ## [1.0.0] - 2026-12-09
 
 ### Added

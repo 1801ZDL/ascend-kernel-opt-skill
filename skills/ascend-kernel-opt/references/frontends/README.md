@@ -26,7 +26,7 @@ Every programming layer shares **Layer 1** (hardware ceilings, Roofline, PMU att
 | Layer / Frontend | Level | Status | Guide | Examples |
 | :--- | :--- | :--- | :--- | :--- |
 | **AscendC** (`AscendC::Reg` / `tikcfw`) | C++ Kernel API | **Production Ready** | [ascendc.md](./ascendc.md) | [examples/ascendc/](../../examples/ascendc/) |
-| **CCEC / BiSheng LLVM** | Low-level C++ / LLVM IR / ASM | **Starter + Open Template** | [ccec-llvm.md](./ccec-llvm.md) | *(Open for PRs: `examples/ccec-llvm/`)* |
+| **CCEC / BiSheng LLVM** | Low-level C++ / LLVM IR / ASM | **Starter + Open Template** with verified bitcode capture and ELF extraction | [ccec-llvm.md](./ccec-llvm.md) | *(Open for PRs: `examples/ccec-llvm/`)* |
 | **Triton-Ascend** | Python Block DSL | **Starter + Open Template** | [triton-ascend.md](./triton-ascend.md) | *(Open for PRs: `examples/triton-ascend/`)* |
 | **NPU-IR** (BiShengIR / MLIR) | Compiler IR | **Open Template** | [npu-ir.md](./npu-ir.md) | *(Open for PRs: `examples/npu-ir/`)* |
 | **TileLang** | Tile-level Python DSL | **Open Template** | [tilelang.md](./tilelang.md) | *(Open for PRs: `examples/tilelang/`)* |
