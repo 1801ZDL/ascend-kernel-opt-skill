@@ -4,6 +4,11 @@ All notable changes to `ascend-kernel-opt-skill` will be documented in this file
 
 ## [Unreleased]
 
+- Added **3-repo Freshness Radar, Heartbeat Sync & Safe Skill Auto-Update** across `kb_sync.py`, `kb_mcp_server.py`, `SKILL.md`, `install.sh`, and `scripts/auto_sync_repos.sh`:
+  - Strictly read-only `git fetch` radar (5-min TTL) for optional companion `kernel_repo`, surfacing compact `repo_updates` alerts in `kb_board`/`kb_recent`/`kb_playbook`/`kb_sync_status` only when `origin/main` advances (zero extra tokens when up to date, never touches dirty worktrees).
+  - Safe lossless `--ff-only` auto-update for clean `skill_repo` checkouts on `main` (with `ASCEND_AUTO_UPDATE_SKILL=0` opt-out) plus optional background cron installer (`./install.sh --kernel-repo ... --install-cron` -> `scripts/auto_sync_repos.sh`).
+  - Added every 3–5 iteration heartbeat sync rule to `SKILL.md` and `references/07-team-live-kb.md`.
+
 - Documented CANN 9.2 BiSheng `>32 VReg` / runtime `RegTensor` indexing pitfall (`Unsupported Inst must be hoisted` + UB scratch / `if constexpr` fix) in `references/05-pitfalls-and-sync-rules.md`, and hardened `kb_sync.py` with HTTP/1.1 fetch/push retry, 48h archive grace window, append-only `promoted` verdict, and lock-safe `save-digest`.
 
 - Added **Team Live KB & Multi-Agent MCP Network** (Option A: code & private data decoupled, zero external Python dependencies):

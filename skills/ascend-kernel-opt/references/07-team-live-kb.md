@@ -52,9 +52,11 @@ Works identically across isolated directories, Docker containers, or separate ma
 git clone https://github.com/1801ZDL/ascend-kernel-opt-skill.git ~/ascend-kernel-opt-skill
 git clone https://gitcode.com/<org>/ascend-team-kb-private.git ~/ascend-team-kb
 
-# 2. Install skill (symlinked) + bind private KB + print ready-to-paste MCP configs
+# 2. Install skill (symlinked) + bind private KB (+ optional kernel source repo radar) + print MCP configs
 cd ~/ascend-kernel-opt-skill
 ./install.sh --symlink --all --kb-repo ~/ascend-team-kb --author <your-handle> --print-mcp
+# Optional: also bind your team kernel source repo for read-only MCP freshness alerts & safe background sync cron:
+# ./install.sh --symlink --all --kb-repo ~/ascend-team-kb --kernel-repo ~/your-kernel-repo --author <your-handle> --install-cron --print-mcp
 ```
 
 Paste the printed MCP block for your agent (**Antigravity**, **Claude Code**, **Codex**, **OpenCode**, or **Cursor**). No `pip install` or extra Python packages are required — only Python 3.8+ standard library (`sqlite3` FTS5 + `json` + `git`).
@@ -74,7 +76,18 @@ Every agent connected via MCP gets 8 native tools (all also callable directly vi
 | `kb_publish` | `publish --type win\|dead_end\|pitfall --recipe ...` | Validate (evidence + sanitization gate) & push a new atomic experience card (supports `--supersedes` to replace older cards) |
 | `kb_verify` | `verify --card-id <id> --verdict reproduced ...` | Append peer reproduction/dispute/obsolete record (`candidate -> verified`) |
 | `kb_board` | `board read` / `board update --op ...` | Coordinate per-operator status, best score, bottleneck, and dead ends |
-| `kb_sync_status` | `status` / `sync` | Inspect configured KB repo, git remote, and force immediate sync |
+| `kb_sync_status` | `status` / `sync` | Inspect configured KB repo, git remote, companion repo freshness radar (`kernel_repo` & `skill_repo`), and force immediate sync |
+
+---
+
+## 4.5 Companion Repo Freshness Radar, Heartbeat Sync & Safe Skill Auto-Update
+
+Because remote Git hosts are pull-based, the MCP engine adds a zero-disruption freshness radar across all three layers:
+
+1. **Private KB repo (`kb_repo`)**: Automatically pulls every **15 s** (TTL) on any `kb_*` read and rebase-retries on write.
+2. **Companion kernel source repo (`kernel_repo`, strictly READ-ONLY)**: Configured via `ASCEND_KERNEL_REPO`, `kb_sync.py configure --kernel-repo <dir>`, or `./install.sh --kernel-repo <dir>`. Every **5 min** (TTL, `ASCEND_RADAR_TTL`), `kb_board` / `kb_recent` / `kb_playbook` / `kb_sync_status` runs a **read-only `git fetch origin`** (never modifies your working tree or active branch!). Whenever `origin/main` is ahead of `HEAD`, a compact `repo_updates` alert is attached to the MCP response (0 extra tokens when up to date).
+3. **Public skill repo (`skill_repo`, safe `--ff-only`)**: Auto-detected from symlinked checkouts (or `--skill-repo`). When the checkout is **clean (`0` dirty files)**, on `main`/`master`, and `0` commits ahead of `origin`, it safely fast-forwards (`git merge --ff-only`) new Tier-1 methodology/scripts and reindexes `core_docs` automatically (disable with `ASCEND_AUTO_UPDATE_SKILL=0` or `configure --no-auto-update-skill`).
+4. **Heartbeat sync rule & optional cron**: During long optimization runs, agents call `kb_board(action="read", operator=...)` + `kb_recent(hours=2)` every **3–5 iterations** and rebase onto `origin/main` only at a clean checkpoint. On hosts with `cron`, `./install.sh --install-cron` installs `scripts/auto_sync_repos.sh` (runs at `:10` and `:40` every hour, including `09:10` right after daily distillation) to keep the public skill repo fast-forwarded, the KB indexed, and the kernel repo's `origin` refs warm read-only.
 
 ---
 

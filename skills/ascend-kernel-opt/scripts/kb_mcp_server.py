@@ -39,6 +39,9 @@ SERVER_INSTRUCTIONS = (
     "Before starting an operator or debugging a bottleneck/compiler error, call kb_playbook(frontend=..., bottleneck=...) "
     "for a single-call aggregated recipe sheet, or kb_search (which returns actionable_recipe inline plus cross_operator_cards "
     "and live board_hints so you do not need to open many case files). "
+    "During long optimization loops, run a heartbeat sync every 3-5 iterations (or before starting a new hypothesis): "
+    "call kb_board(action='read', operator=...) and kb_recent(hours=2); if 'repo_updates' reports new upstream commits "
+    "on your kernel or skill repo, rebase or pull at your next clean checkpoint without overwriting dirty work. "
     "Use kb_board(action='update') to overwrite your single per-operator progress shard during iterative tuning. "
     "Publish a card with kb_publish only for verified milestone wins, dead ends, or pitfalls — always fill actionable_recipe "
     "with the concise reusable fix, and pass supersedes=['<old_card_id>'] when replacing an earlier card."
@@ -252,7 +255,10 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "kb_sync_status",
-        "description": "Check live team KB repo configuration, git remote/branch status, and index counts; optionally force an immediate git pull.",
+        "description": (
+            "Check live team KB repo configuration, git remote/branch status, index counts, and read-only freshness radar "
+            "for optional companion repos (kernel source repo & public skill repo); optionally force an immediate git pull/fetch."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -268,11 +274,15 @@ class MCPDispatcher:
         self,
         *,
         kb_repo: Optional[Path] = None,
+        kernel_repo: Optional[Path] = None,
+        skill_repo: Optional[Path] = None,
         no_push: bool = False,
         no_pull: bool = False,
         allow_public_upstream: bool = False,
     ) -> None:
         self.kb_repo = kb_repo
+        self.kernel_repo = kernel_repo
+        self.skill_repo = skill_repo
         self.no_push = no_push
         self.no_pull = no_pull
         self.allow_public_upstream = allow_public_upstream
@@ -289,6 +299,8 @@ class MCPDispatcher:
                 only_verified=bool(args.get("only_verified", False)),
                 max_per_group=int(args.get("max_per_group", 8)),
                 kb_repo=self.kb_repo,
+                kernel_repo=self.kernel_repo,
+                skill_repo=self.skill_repo,
                 force_pull=bool(args.get("force_pull", False)),
                 no_pull=self.no_pull,
             )
@@ -335,6 +347,8 @@ class MCPDispatcher:
                 include_obsolete=bool(args.get("include_obsolete", False)),
                 limit=int(args.get("limit", 15)),
                 kb_repo=self.kb_repo,
+                kernel_repo=self.kernel_repo,
+                skill_repo=self.skill_repo,
                 force_pull=bool(args.get("force_pull", False)),
                 no_pull=self.no_pull,
             )
@@ -369,6 +383,8 @@ class MCPDispatcher:
                 res = kb_sync.kb_board_read(
                     operator=args.get("operator"),
                     kb_repo=self.kb_repo,
+                    kernel_repo=self.kernel_repo,
+                    skill_repo=self.skill_repo,
                     force_pull=bool(args.get("force_pull", False)),
                     no_pull=self.no_pull,
                 )
@@ -394,6 +410,8 @@ class MCPDispatcher:
         if name == "kb_sync_status":
             res = kb_sync.kb_sync_status(
                 kb_repo=self.kb_repo,
+                kernel_repo=self.kernel_repo,
+                skill_repo=self.skill_repo,
                 force_pull=bool(args.get("force_pull", False)),
                 no_pull=self.no_pull,
             )
@@ -625,14 +643,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--port", type=int, default=8765, help="HTTP bind port (only for --transport http)")
     ap.add_argument("--auth-token", help="Optional HTTP auth token (or set ASCEND_KB_HTTP_TOKEN)")
     ap.add_argument("--kb-repo", help="Path to private team KB git repo (overrides ASCEND_KB_REPO)")
+    ap.add_argument("--kernel-repo", help="Optional path to team kernel source repo for read-only freshness radar (overrides ASCEND_KERNEL_REPO)")
+    ap.add_argument("--skill-repo", help="Optional path to public skill repo for read-only freshness radar (overrides ASCEND_SKILL_REPO)")
     ap.add_argument("--no-push", action="store_true", help="Commit locally without git push (useful for offline tests)")
     ap.add_argument("--no-pull", action="store_true", help="Skip git pull on reads")
     ap.add_argument("--allow-public-upstream", action="store_true", help="Allow writes even if remote matches public upstream")
     args = ap.parse_args(argv)
 
     kb_repo = Path(os.path.expanduser(args.kb_repo)).resolve() if args.kb_repo else None
+    kernel_repo = Path(os.path.expanduser(args.kernel_repo)).resolve() if args.kernel_repo else None
+    skill_repo = Path(os.path.expanduser(args.skill_repo)).resolve() if args.skill_repo else None
     dispatcher = MCPDispatcher(
         kb_repo=kb_repo,
+        kernel_repo=kernel_repo,
+        skill_repo=skill_repo,
         no_push=args.no_push,
         no_pull=args.no_pull,
         allow_public_upstream=args.allow_public_upstream,

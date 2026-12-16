@@ -40,6 +40,7 @@ INDEX_DB_FILE = ".kb_index.sqlite"
 LOCK_FILE = ".kb_sync.lock"
 LAST_PULL_FILE = ".kb_last_pull"
 DEFAULT_PULL_TTL_SEC = 15
+DEFAULT_RADAR_TTL_SEC = 300
 
 VALID_CARD_TYPES = ("win", "dead_end", "pitfall", "compiler_trick", "pattern")
 VALID_VERDICTS = ("reproduced", "disputed", "obsolete", "promoted")
@@ -226,6 +227,73 @@ def resolve_pull_ttl(explicit_ttl: Optional[int] = None) -> int:
     return DEFAULT_PULL_TTL_SEC
 
 
+def resolve_radar_ttl(explicit_ttl: Optional[int] = None) -> int:
+    if explicit_ttl is not None:
+        return max(0, int(explicit_ttl))
+    env_val = os.environ.get("ASCEND_RADAR_TTL")
+    if env_val is not None:
+        try:
+            return max(0, int(env_val))
+        except ValueError:
+            pass
+    cfg_val = load_user_config().get("radar_ttl_sec")
+    if cfg_val is not None:
+        try:
+            return max(0, int(cfg_val))
+        except ValueError:
+            pass
+    return DEFAULT_RADAR_TTL_SEC
+
+
+def resolve_kernel_repo(explicit_path: Optional[str] = None) -> Optional[Path]:
+    """Resolve optional companion kernel source repo for read-only freshness radar."""
+    for raw in (
+        explicit_path,
+        os.environ.get("ASCEND_KERNEL_REPO"),
+        load_user_config().get("kernel_repo"),
+    ):
+        if raw:
+            p = Path(os.path.expanduser(str(raw))).resolve()
+            if p.is_dir():
+                return p
+    return None
+
+
+def resolve_skill_repo(explicit_path: Optional[str] = None) -> Optional[Path]:
+    """Resolve public skill repo for read-only freshness radar (auto-detects symlinked git checkout)."""
+    for raw in (
+        explicit_path,
+        os.environ.get("ASCEND_SKILL_REPO"),
+        load_user_config().get("skill_repo"),
+    ):
+        if raw:
+            p = Path(os.path.expanduser(str(raw))).resolve()
+            if p.is_dir():
+                return p
+
+    auto_root = get_skill_root().parent.parent
+    if (auto_root / ".git").exists():
+        return auto_root.resolve()
+    return None
+
+
+def resolve_auto_update_skill(explicit: Optional[bool] = None) -> bool:
+    """Whether to auto fast-forward clean public skill repo on main when behind origin (default: True)."""
+    if explicit is not None:
+        return bool(explicit)
+    env_val = os.environ.get("ASCEND_AUTO_UPDATE_SKILL")
+    if env_val is not None:
+        low = env_val.strip().lower()
+        if low in ("0", "false", "no", "off"):
+            return False
+        if low in ("1", "true", "yes", "on"):
+            return True
+    cfg_val = load_user_config().get("auto_update_skill")
+    if isinstance(cfg_val, bool):
+        return cfg_val
+    return True
+
+
 @contextlib.contextmanager
 def repo_lock(kb_repo: Path) -> Iterable[None]:
     kb_repo.mkdir(parents=True, exist_ok=True)
@@ -290,6 +358,257 @@ def _get_git_branch(kb_repo: Path) -> str:
 def _remote_branch_exists(kb_repo: Path, branch: str, remote: str = "origin") -> bool:
     res = _run_git(kb_repo, ["rev-parse", "--verify", f"refs/remotes/{remote}/{branch}"], timeout=5)
     return res.returncode == 0
+
+
+def _detect_upstream_ref(repo_path: Path, remote: str = "origin") -> Optional[str]:
+    """Detect the default upstream tracking ref (origin/main, origin/master, or origin/HEAD target)."""
+    sym = _run_git(repo_path, ["symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD"], timeout=5)
+    if sym.returncode == 0 and sym.stdout.strip():
+        cand = sym.stdout.strip()
+        if _run_git(repo_path, ["rev-parse", "--verify", cand], timeout=5).returncode == 0:
+            return cand
+    for branch in ("main", "master", _get_git_branch(repo_path)):
+        if _remote_branch_exists(repo_path, branch, remote=remote):
+            return f"{remote}/{branch}"
+    return None
+
+
+def _probe_single_companion_repo(
+    kb_repo: Path,
+    repo_key: str,
+    repo_path: Optional[Path],
+    *,
+    force: bool = False,
+    no_pull: bool = False,
+    radar_ttl: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Strictly read-only git freshness probe (fetch only; NEVER modifies working tree or branches)."""
+    if repo_path is None:
+        return {"configured": False}
+    if not repo_path.is_dir() or not _is_git_repo(repo_path):
+        return {"configured": False, "path": str(repo_path), "reason": "not_git_repo"}
+
+    remote_url = _get_git_remote_url(repo_path)
+    if not remote_url:
+        return {"configured": True, "path": str(repo_path), "reason": "no_remote", "behind_main": 0}
+
+    ttl = resolve_radar_ttl(radar_ttl)
+    meta_key = f"radar_fetch_ts:{repo_key}"
+    now = time.time()
+    fetched = False
+    fetch_reason = "throttled"
+    fetch_warning: Optional[str] = None
+
+    should_fetch = not no_pull
+    if should_fetch and not force and ttl > 0:
+        try:
+            con = _open_index(kb_repo)
+            try:
+                row = con.execute("SELECT value FROM meta_info WHERE key = ?", (meta_key,)).fetchone()
+                if row is not None and (now - float(row["value"])) < ttl:
+                    should_fetch = False
+            finally:
+                con.close()
+        except Exception:
+            pass
+    elif no_pull:
+        fetch_reason = "no_pull"
+
+    if should_fetch:
+        try:
+            fetch_res = None
+            for attempt in range(1, 3):
+                cmd = ["fetch", "--quiet", "origin"]
+                if attempt >= 2:
+                    cmd = ["-c", "http.version=HTTP/1.1", *cmd]
+                fetch_res = _run_git(repo_path, cmd, timeout=12)
+                if fetch_res.returncode == 0:
+                    break
+                time.sleep(0.3 * attempt)
+            if fetch_res is not None and fetch_res.returncode == 0:
+                fetched = True
+                fetch_reason = "fetched"
+                try:
+                    con = _open_index(kb_repo)
+                    try:
+                        con.execute(
+                            "INSERT OR REPLACE INTO meta_info (key, value) VALUES (?, ?)",
+                            (meta_key, f"{time.time():.3f}"),
+                        )
+                        con.commit()
+                    finally:
+                        con.close()
+                except Exception:
+                    pass
+            else:
+                fetch_reason = "fetch_failed"
+                fetch_warning = (fetch_res.stderr.strip() if fetch_res else "unknown")[:160]
+        except subprocess.TimeoutExpired:
+            fetch_reason = "timeout"
+            fetch_warning = "read-only git fetch timed out"
+
+    branch = _get_git_branch(repo_path)
+    upstream_ref = _detect_upstream_ref(repo_path)
+    behind_main = 0
+    ahead_of_main = 0
+    latest_commits: List[str] = []
+
+    if upstream_ref:
+        rev_behind = _run_git(repo_path, ["rev-list", "--count", f"HEAD..{upstream_ref}"], timeout=5)
+        if rev_behind.returncode == 0 and rev_behind.stdout.strip().isdigit():
+            behind_main = int(rev_behind.stdout.strip())
+        rev_ahead = _run_git(repo_path, ["rev-list", "--count", f"{upstream_ref}..HEAD"], timeout=5)
+        if rev_ahead.returncode == 0 and rev_ahead.stdout.strip().isdigit():
+            ahead_of_main = int(rev_ahead.stdout.strip())
+        if behind_main > 0:
+            log_res = _run_git(repo_path, ["log", "--oneline", "-n", "3", f"HEAD..{upstream_ref}"], timeout=5)
+            if log_res.returncode == 0:
+                latest_commits = [ln.strip() for ln in log_res.stdout.splitlines() if ln.strip()]
+
+    status_res = _run_git(repo_path, ["status", "--porcelain"], timeout=5)
+    dirty_files = (
+        len([ln for ln in status_res.stdout.splitlines() if ln.strip()])
+        if status_res.returncode == 0
+        else 0
+    )
+
+    auto_updated = False
+    applied_commits: List[str] = []
+    hint: Optional[str] = None
+
+    # Safe lossless fast-forward auto-update ONLY for the public skill repo when clean on main/master
+    if (
+        repo_key == "skill_repo"
+        and behind_main > 0
+        and upstream_ref
+        and not no_pull
+        and resolve_auto_update_skill()
+        and dirty_files == 0
+        and ahead_of_main == 0
+        and branch in ("main", "master")
+    ):
+        ff_res = _run_git(repo_path, ["merge", "--ff-only", "--quiet", upstream_ref], timeout=15)
+        if ff_res.returncode == 0:
+            auto_updated = True
+            applied_commits = list(latest_commits)
+            behind_main = 0
+            latest_commits = []
+            hint = (
+                f"Auto fast-forwarded skill repo from {upstream_ref} "
+                f"({len(applied_commits)} commit(s)); updated SKILL.md & Tier-1 references are now active."
+            )
+
+    if not auto_updated and behind_main > 0 and upstream_ref:
+        if repo_key == "skill_repo":
+            if dirty_files == 0:
+                hint = (
+                    f"{upstream_ref} has {behind_main} new commit(s). "
+                    f"Run 'git -C {repo_path} pull --ff-only' to load updated Tier-1 methodology & scripts."
+                )
+            else:
+                hint = (
+                    f"{upstream_ref} has {behind_main} new commit(s) (local skill repo has {dirty_files} dirty file(s)); "
+                    "review before pulling."
+                )
+        else:
+            if dirty_files == 0 and branch in ("main", "master"):
+                hint = (
+                    f"{upstream_ref} has {behind_main} new baseline commit(s). "
+                    f"Run 'git -C {repo_path} pull --rebase' to sync latest verified baselines."
+                )
+            else:
+                hint = (
+                    f"{upstream_ref} has {behind_main} new baseline commit(s) while on branch '{branch}' "
+                    f"(dirty_files={dirty_files}). Do NOT force-pull over uncommitted edits — "
+                    f"inspect or rebase onto {upstream_ref} at your next clean checkpoint."
+                )
+
+    info: Dict[str, Any] = {
+        "configured": True,
+        "path": str(repo_path),
+        "remote": _redact_remote_url(remote_url),
+        "branch": branch,
+        "upstream": upstream_ref,
+        "fetched": fetched,
+        "fetch_status": fetch_reason,
+        "behind_main": behind_main,
+        "ahead_of_main": ahead_of_main,
+        "dirty_files": dirty_files,
+    }
+    if auto_updated:
+        info["auto_updated"] = True
+        info["applied_commits"] = applied_commits
+    if latest_commits:
+        info["latest_upstream_commits"] = latest_commits
+    if hint:
+        info["hint"] = hint
+    if fetch_warning:
+        info["warning"] = fetch_warning
+    return info
+
+
+def probe_companion_repos(
+    kb_repo: Path,
+    *,
+    kernel_repo: Optional[Path] = None,
+    skill_repo: Optional[Path] = None,
+    force: bool = False,
+    no_pull: bool = False,
+    radar_ttl: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Probe optional companion repos (kernel source repo read-only; skill repo optional ff-only)."""
+    k_path = kernel_repo or resolve_kernel_repo()
+    s_path = skill_repo or resolve_skill_repo()
+    if k_path is not None and k_path.resolve() == kb_repo.resolve():
+        k_path = None
+    if s_path is not None and s_path.resolve() == kb_repo.resolve():
+        s_path = None
+
+    k_info = _probe_single_companion_repo(
+        kb_repo, "kernel_repo", k_path, force=force, no_pull=no_pull, radar_ttl=radar_ttl
+    )
+    s_info = _probe_single_companion_repo(
+        kb_repo, "skill_repo", s_path, force=force, no_pull=no_pull, radar_ttl=radar_ttl
+    )
+    if s_info.get("auto_updated"):
+        try:
+            rebuild_index_incremental(kb_repo, include_core=True)
+        except Exception:
+            pass
+
+    updates: List[Dict[str, Any]] = []
+    for key, info in (("kernel_repo", k_info), ("skill_repo", s_info)):
+        if info.get("configured") and info.get("auto_updated"):
+            updates.append(
+                {
+                    "repo": key,
+                    "auto_updated": True,
+                    "upstream": info.get("upstream"),
+                    "applied_commits": info.get("applied_commits", []),
+                    "hint": info.get("hint"),
+                }
+            )
+        elif info.get("configured") and int(info.get("behind_main") or 0) > 0:
+            updates.append(
+                {
+                    "repo": key,
+                    "branch": info.get("branch"),
+                    "upstream": info.get("upstream"),
+                    "behind_main": info.get("behind_main"),
+                    "dirty_files": info.get("dirty_files"),
+                    "latest_commits": info.get("latest_upstream_commits", []),
+                    "hint": info.get("hint"),
+                }
+            )
+
+    return {
+        "updates_available": bool(updates),
+        "updates": updates,
+        "repos": {
+            "kernel_repo": k_info,
+            "skill_repo": s_info,
+        },
+    }
 
 
 def check_write_allowed(kb_repo: Path, allow_public_upstream: bool = False) -> None:
@@ -1296,6 +1615,8 @@ def init_kb_repo(
 def kb_sync_status(
     *,
     kb_repo: Optional[Path] = None,
+    kernel_repo: Optional[Path] = None,
+    skill_repo: Optional[Path] = None,
     force_pull: bool = False,
     no_pull: bool = False,
 ) -> Dict[str, Any]:
@@ -1315,6 +1636,13 @@ def kb_sync_status(
         remote_url = _get_git_remote_url(repo)
         branch = _get_git_branch(repo) if _is_git_repo(repo) else None
         has_marker = (repo / KB_MARKER_FILE).is_file()
+        radar = probe_companion_repos(
+            repo,
+            kernel_repo=kernel_repo,
+            skill_repo=skill_repo,
+            force=force_pull,
+            no_pull=no_pull,
+        )
         return {
             "configured": True,
             "kb_repo": str(repo),
@@ -1324,6 +1652,7 @@ def kb_sync_status(
             "author": resolve_author(None, repo),
             "sync": sync_info,
             "counts": counts,
+            "repo_radar": radar,
         }
 
 
@@ -1636,6 +1965,8 @@ def kb_recent(
     include_obsolete: bool = False,
     limit: int = 15,
     kb_repo: Optional[Path] = None,
+    kernel_repo: Optional[Path] = None,
+    skill_repo: Optional[Path] = None,
     force_pull: bool = False,
     no_pull: bool = False,
 ) -> Dict[str, Any]:
@@ -1673,17 +2004,24 @@ def kb_recent(
                     continue
                 if len(cards) < limit:
                     cards.append(summary_obj)
-            return {
-                "configured": True,
-                "sync": sync_info,
-                "since_utc": cutoff,
-                "hours": hours,
-                "count": len(cards),
-                "hidden_obsolete_count": hidden_obsolete_count,
-                "cards": cards,
-            }
         finally:
             con.close()
+
+        result: Dict[str, Any] = {
+            "configured": True,
+            "sync": sync_info,
+            "since_utc": cutoff,
+            "hours": hours,
+            "count": len(cards),
+            "hidden_obsolete_count": hidden_obsolete_count,
+            "cards": cards,
+        }
+        radar = probe_companion_repos(
+            repo, kernel_repo=kernel_repo, skill_repo=skill_repo, force=force_pull, no_pull=no_pull
+        )
+        if radar["updates_available"]:
+            result["repo_updates"] = radar["updates"]
+        return result
 
 
 def validate_card_payload(payload: Dict[str, Any]) -> Tuple[List[str], List[str]]:
@@ -1979,6 +2317,8 @@ def kb_board_read(
     *,
     operator: Optional[str] = None,
     kb_repo: Optional[Path] = None,
+    kernel_repo: Optional[Path] = None,
+    skill_repo: Optional[Path] = None,
     force_pull: bool = False,
     no_pull: bool = False,
 ) -> Dict[str, Any]:
@@ -2016,10 +2356,16 @@ def kb_board_read(
                 for de in payload.get("dead_ends") or []:
                     if de not in entry["all_dead_ends"]:
                         entry["all_dead_ends"].append(de)
-
-            return {"configured": True, "sync": sync_info, "operators": grouped}
         finally:
             con.close()
+
+        result: Dict[str, Any] = {"configured": True, "sync": sync_info, "operators": grouped}
+        radar = probe_companion_repos(
+            repo, kernel_repo=kernel_repo, skill_repo=skill_repo, force=force_pull, no_pull=no_pull
+        )
+        if radar["updates_available"]:
+            result["repo_updates"] = radar["updates"]
+        return result
 
 
 def kb_board_update(
@@ -2180,6 +2526,8 @@ def kb_playbook(
     only_verified: bool = False,
     max_per_group: int = 8,
     kb_repo: Optional[Path] = None,
+    kernel_repo: Optional[Path] = None,
+    skill_repo: Optional[Path] = None,
     force_pull: bool = False,
     no_pull: bool = False,
 ) -> Dict[str, Any]:
@@ -2230,6 +2578,10 @@ def kb_playbook(
                 active.append(c)
         finally:
             con.close()
+
+        radar = probe_companion_repos(
+            repo, kernel_repo=kernel_repo, skill_repo=skill_repo, force=force_pull, no_pull=no_pull
+        )
 
     def _sort_key(c: Dict[str, Any]) -> Tuple[int, int, float, str]:
         sr = status_rank.get(c["status"].lower(), 9)
@@ -2294,7 +2646,7 @@ def kb_playbook(
                         f"  - Takeaway: {e['recipe']}"
                     )
 
-    return {
+    result: Dict[str, Any] = {
         "configured": True,
         "sync": sync_info,
         "active_count": len(active),
@@ -2302,6 +2654,9 @@ def kb_playbook(
         "groups": grouped,
         "markdown": "\n".join(md_lines),
     }
+    if radar["updates_available"]:
+        result["repo_updates"] = radar["updates"]
+    return result
 
 
 def kb_archive(
@@ -2487,9 +2842,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--allow-public-upstream", action="store_true", help="Allow writes even if remote is public upstream")
 
     p_cfg = sub.add_parser("configure", help="Save local user pointer config (~/.config/ascend-kernel-opt/config.json)")
-    p_cfg.add_argument("--kb-repo", dest="cfg_kb_repo", required=True, help="Path to cloned team KB repo")
+    p_cfg.add_argument("--kb-repo", dest="cfg_kb_repo", help="Path to cloned team KB repo")
+    p_cfg.add_argument("--kernel-repo", dest="cfg_kernel_repo", help="Optional path to team kernel source repo for read-only freshness radar")
+    p_cfg.add_argument("--skill-repo", dest="cfg_skill_repo", help="Optional path to public skill repo for freshness radar / safe ff-only sync")
     p_cfg.add_argument("--author", help="Contributor handle (slug)")
-    p_cfg.add_argument("--pull-ttl", type=int, help="Auto-pull throttle window in seconds (default: 15)")
+    p_cfg.add_argument("--pull-ttl", type=int, help="KB auto-pull throttle window in seconds (default: 15)")
+    p_cfg.add_argument("--radar-ttl", type=int, help="Companion repo fetch throttle window in seconds (default: 300)")
+    p_cfg.add_argument("--auto-update-skill", dest="auto_update_skill", action="store_true", default=None, help="Auto fast-forward clean public skill repo on main (default: true)")
+    p_cfg.add_argument("--no-auto-update-skill", dest="auto_update_skill", action="store_false", help="Disable auto fast-forward of public skill repo (alert-only mode)")
 
     sub.add_parser("status", help="Show KB configuration, git sync status, and index counts")
     sub.add_parser("sync", help="Force git pull and incremental SQLite FTS5 reindex")
@@ -2622,14 +2982,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.cmd == "configure":
-            resolved = Path(os.path.expanduser(args.cfg_kb_repo)).resolve()
-            cfg = save_user_config(
-                {
-                    "kb_repo": str(resolved),
-                    "author": slugify(args.author, max_len=24, default="agent") if args.author else None,
-                    "pull_ttl_sec": args.pull_ttl,
-                }
-            )
+            updates: Dict[str, Any] = {}
+            if args.cfg_kb_repo:
+                updates["kb_repo"] = str(Path(os.path.expanduser(args.cfg_kb_repo)).resolve())
+            if args.cfg_kernel_repo:
+                updates["kernel_repo"] = str(Path(os.path.expanduser(args.cfg_kernel_repo)).resolve())
+            if args.cfg_skill_repo:
+                updates["skill_repo"] = str(Path(os.path.expanduser(args.cfg_skill_repo)).resolve())
+            if args.author:
+                updates["author"] = slugify(args.author, max_len=24, default="agent")
+            if args.pull_ttl is not None:
+                updates["pull_ttl_sec"] = args.pull_ttl
+            if args.radar_ttl is not None:
+                updates["radar_ttl_sec"] = args.radar_ttl
+            if args.auto_update_skill is not None:
+                updates["auto_update_skill"] = bool(args.auto_update_skill)
+            if not updates:
+                raise RuntimeError(
+                    "Pass at least one option to configure (--kb-repo, --kernel-repo, --skill-repo, --author, --pull-ttl, --radar-ttl, or --[no-]auto-update-skill)."
+                )
+            cfg = save_user_config(updates)
             _print_output({"ok": True, "config_path": str(cfg), "config": load_user_config()}, args.as_json)
             return 0
 

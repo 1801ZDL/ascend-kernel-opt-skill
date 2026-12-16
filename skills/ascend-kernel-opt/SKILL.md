@@ -93,6 +93,7 @@ Stop polishing the hot loop once the dominant pipe hits realistic physical ceili
 
 If `kb_*` MCP tools are available (or `ASCEND_KB_REPO` is configured for `./scripts/kb_sync.py`), treat the team KB as shared real-time memory across all teammates' agents:
 - **Before Step 0 / starting an operator**: Call `kb_playbook(frontend=...)` (1-call live recipe sheet) + `kb_recent(hours=24)` + `kb_board(action="read", operator=...)` to inherit teammates' proven methods and skip dead ends.
+- **Heartbeat sync during long loops (every 3–5 iterations or before a new hypothesis)**: Re-call `kb_board(action="read", operator=...)` + `kb_recent(hours=2)` (auto-pulls team KB, safely fast-forwards a clean public skill repo, and surfaces `repo_updates` if your companion kernel repo's `origin/main` advanced — rebase/inspect at a clean checkpoint, never force-pull over dirty work).
 - **At Step 3 (bottleneck or compiler/accuracy error)**: Call `kb_playbook(frontend=..., bottleneck=...)` or `kb_search(query=<pipe or error>)` (returns `actionable_recipe`, `cross_operator_cards`, and `board_hints` inline — rarely needs multiple `kb_get` calls).
 - **After Step 4 (verified result)**:
   - Iterative tuning on the same operator → overwrite `kb_board(action="update", ...)` (1 file per author; don't emit a card for every minor tweak).

@@ -29,7 +29,10 @@ SKILL_SRC="${SCRIPT_DIR}/skills/${SKILL_NAME}"
 MODE_SYMLINK=0
 MODE_UNINSTALL=0
 MODE_PRINT_MCP=0
+MODE_INSTALL_CRON=0
+MODE_UNINSTALL_CRON=0
 KB_REPO_PATH=""
+KERNEL_REPO_PATH=""
 KB_AUTHOR=""
 TARGETS=()
 PLUGIN_TARGETS=()
@@ -48,9 +51,12 @@ Targets (default if none specified: --global):
   --target <dir>    Install skill into a custom skills directory (<dir>/ascend-kernel-opt)
 
 Team Live KB / MCP Options (Option A: private data repo decoupled from skill repo):
-  --kb-repo <dir>   Bind your cloned private team KB repo (~/.config/ascend-kernel-opt/config.json)
-  --author <name>   Set your contributor handle for live team KB cards and board shards
-  --print-mcp       Print ready-to-paste MCP server configs for Antigravity, Claude Code, Codex, OpenCode, Cursor
+  --kb-repo <dir>      Bind your cloned private team KB repo (~/.config/ascend-kernel-opt/config.json)
+  --kernel-repo <dir>  Optional: bind team kernel source repo for MCP read-only freshness radar
+  --author <name>      Set your contributor handle for live team KB cards and board shards
+  --print-mcp          Print ready-to-paste MCP server configs for Antigravity, Claude Code, Codex, OpenCode, Cursor
+  --install-cron       Install safe background cron (every 30m at :10/:40): ff-only skill repo + KB sync + read-only kernel fetch
+  --uninstall-cron     Remove the background auto-sync cron entry
 
 Options:
   --symlink         Create symlinks back to this repo instead of copying (ideal for live development)
@@ -86,6 +92,14 @@ while [[ $# -gt 0 ]]; do
       fi
       KB_REPO_PATH="$1"
       ;;
+    --kernel-repo)
+      shift
+      if [[ $# -eq 0 ]]; then
+        echo "[ERROR] --kernel-repo requires a directory path" >&2
+        exit 1
+      fi
+      KERNEL_REPO_PATH="$1"
+      ;;
     --author)
       shift
       if [[ $# -eq 0 ]]; then
@@ -94,9 +108,11 @@ while [[ $# -gt 0 ]]; do
       fi
       KB_AUTHOR="$1"
       ;;
-    --print-mcp)   MODE_PRINT_MCP=1 ;;
-    --symlink)     MODE_SYMLINK=1 ;;
-    --uninstall)   MODE_UNINSTALL=1 ;;
+    --print-mcp)      MODE_PRINT_MCP=1 ;;
+    --install-cron)   MODE_INSTALL_CRON=1 ;;
+    --uninstall-cron) MODE_UNINSTALL_CRON=1 ;;
+    --symlink)        MODE_SYMLINK=1 ;;
+    --uninstall)      MODE_UNINSTALL=1 ;;
     -h|--help)     usage; exit 0 ;;
     *)
       echo "[ERROR] Unknown option: $1" >&2
@@ -161,6 +177,27 @@ print_mcp_configs() {
   if [[ -n "${KB_REPO_PATH}" && -d "${KB_REPO_PATH}" ]]; then
     kb_display="$(cd "${KB_REPO_PATH}" && pwd)"
   fi
+  local kernel_display=""
+  if [[ -n "${KERNEL_REPO_PATH}" ]]; then
+    kernel_display="${KERNEL_REPO_PATH}"
+    if [[ -d "${KERNEL_REPO_PATH}" ]]; then
+      kernel_display="$(cd "${KERNEL_REPO_PATH}" && pwd)"
+    fi
+  fi
+
+  local json_kernel_env=""
+  local claude_kernel_env=""
+  local codex_kernel_env=""
+  local opencode_kernel_env=""
+  if [[ -n "${kernel_display}" ]]; then
+    json_kernel_env=",
+        \"ASCEND_KERNEL_REPO\": \"${kernel_display}\""
+    claude_kernel_env=" -e ASCEND_KERNEL_REPO=\"${kernel_display}\""
+    codex_kernel_env="
+ASCEND_KERNEL_REPO = \"${kernel_display}\""
+    opencode_kernel_env=",
+        \"ASCEND_KERNEL_REPO\": \"${kernel_display}\""
+  fi
 
   cat <<EOF
 
@@ -173,21 +210,21 @@ print_mcp_configs() {
       "command": "python3",
       "args": ["${mcp_script}"],
       "env": {
-        "ASCEND_KB_REPO": "${kb_display}"
+        "ASCEND_KB_REPO": "${kb_display}"${json_kernel_env}
       }
     }
   }
 }
 
 2) Claude Code (one-liner):
-  claude mcp add ascend-kernel-opt-kb -e ASCEND_KB_REPO="${kb_display}" -- python3 "${mcp_script}"
+  claude mcp add ascend-kernel-opt-kb -e ASCEND_KB_REPO="${kb_display}"${claude_kernel_env} -- python3 "${mcp_script}"
 
 3) Codex (~/.codex/config.toml):
 [mcp_servers.ascend-kernel-opt-kb]
 command = "python3"
 args = ["${mcp_script}"]
 [mcp_servers.ascend-kernel-opt-kb.env]
-ASCEND_KB_REPO = "${kb_display}"
+ASCEND_KB_REPO = "${kb_display}"${codex_kernel_env}
 
 4) OpenCode (opencode.json):
 {
@@ -196,7 +233,7 @@ ASCEND_KB_REPO = "${kb_display}"
       "type": "local",
       "command": ["python3", "${mcp_script}"],
       "environment": {
-        "ASCEND_KB_REPO": "${kb_display}"
+        "ASCEND_KB_REPO": "${kb_display}"${opencode_kernel_env}
       }
     }
   }
@@ -205,10 +242,16 @@ EOF
 }
 
 if [[ "${MODE_UNINSTALL}" -eq 0 ]]; then
-  if [[ -n "${KB_REPO_PATH}" ]]; then
+  if [[ -n "${KB_REPO_PATH}" || -n "${KERNEL_REPO_PATH}" ]]; then
     echo ""
-    echo "Configuring live team KB pointer..."
-    CFG_ARGS=(configure --kb-repo "${KB_REPO_PATH}")
+    echo "Configuring live team KB & companion repo radar..."
+    CFG_ARGS=(configure --skill-repo "${SCRIPT_DIR}")
+    if [[ -n "${KB_REPO_PATH}" ]]; then
+      CFG_ARGS+=(--kb-repo "${KB_REPO_PATH}")
+    fi
+    if [[ -n "${KERNEL_REPO_PATH}" ]]; then
+      CFG_ARGS+=(--kernel-repo "${KERNEL_REPO_PATH}")
+    fi
     if [[ -n "${KB_AUTHOR}" ]]; then
       CFG_ARGS+=(--author "${KB_AUTHOR}")
     fi
@@ -217,6 +260,27 @@ if [[ "${MODE_UNINSTALL}" -eq 0 ]]; then
 
   if [[ "${MODE_PRINT_MCP}" -eq 1 ]]; then
     print_mcp_configs
+  fi
+
+  if [[ "${MODE_UNINSTALL_CRON}" -eq 1 ]]; then
+    if command -v crontab >/dev/null 2>&1; then
+      (crontab -l 2>/dev/null | grep -v '# ascend-kernel-opt-auto-sync' || true) | crontab -
+      echo "[CRON] Removed ascend-kernel-opt-auto-sync crontab entry."
+    else
+      echo "[CRON] crontab command not found; nothing to remove."
+    fi
+  elif [[ "${MODE_INSTALL_CRON}" -eq 1 ]]; then
+    if command -v crontab >/dev/null 2>&1; then
+      mkdir -p "${HOME}/.config/ascend-kernel-opt"
+      SYNC_SCRIPT="${SKILL_SRC}/scripts/auto_sync_repos.sh"
+      LOG_FILE="${HOME}/.config/ascend-kernel-opt/auto_sync.log"
+      CRON_LINE="10,40 * * * * bash \"${SYNC_SCRIPT}\" >\"${LOG_FILE}\" 2>&1 # ascend-kernel-opt-auto-sync"
+      ( (crontab -l 2>/dev/null | grep -v '# ascend-kernel-opt-auto-sync' || true); echo "${CRON_LINE}" ) | crontab -
+      echo "[CRON] Installed safe background sync (every 30m at :10/:40, incl. 09:10 after daily curation):"
+      echo "       ${CRON_LINE}"
+    else
+      echo "[CRON] crontab not available in this container; built-in MCP 5-min freshness radar + safe skill auto-ff-pull still runs automatically."
+    fi
   fi
 
   echo ""
