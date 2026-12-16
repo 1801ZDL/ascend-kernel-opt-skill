@@ -4,6 +4,10 @@ All notable changes to `ascend-kernel-opt-skill` will be documented in this file
 
 ## [Unreleased]
 
+- Added **Team Live KB & Multi-Agent MCP Network** (Option A: code & private data decoupled, zero external Python dependencies):
+  - `scripts/kb_sync.py`: append-only conflict-free `live/cards/`, `live/verifications/`, and author-sharded `live/board/` storage; English + Chinese SQLite FTS5 search (with inline `actionable_recipe`, automatic `cross_operator_cards` fallback, and live `board_hints`); `kb_playbook` dynamic `frontend x bottleneck` recipe sheet; evidence & sanitization gates; automatic TTL-throttled `git pull` and rebase-retry `git push`; `supersedes` replacement chains with default obsolete filtering; `archive` compaction and `distill-report` curation digest.
+  - `scripts/kb_mcp_server.py`: dual-mode MCP JSON-RPC 2.0 server (`stdio` default + optional `http` hub) exposing `kb_playbook`, `kb_search`, `kb_get`, `kb_recent`, `kb_publish`, `kb_verify`, `kb_board`, and `kb_sync_status`.
+  - Updated `SKILL.md` with live multi-agent read/write triggers, added `references/07-team-live-kb.md`, and extended `install.sh` with `--kb-repo`, `--author`, and `--print-mcp`.
 - Documented workload-driven kernel iteration, critical-path experiment selection, and verified CCEC bitcode replay and wheel ELF inspection commands.
 
 ## [1.0.0] - 2026-12-09

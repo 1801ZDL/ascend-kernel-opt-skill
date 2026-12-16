@@ -79,6 +79,7 @@ ascend-kernel-opt-skill/
     │   ├── 04-optimization-patterns.md                 # [L1] 8 大跨语言核心优化模式（FP16-pair、L2 Wave、6-op BF16 tanh 等）
     │   ├── 05-pitfalls-and-sync-rules.md               # [L1] 11 大致命坑与同步铁律（V_MTE2、V_S、32B 对齐、16x16x16 补零等）
     │   ├── 06-case-studies.md                          # [L1] 10 个 CANNBench 算子 + L3 融合算子 V1→V10 实战复盘
+    │   ├── 07-team-live-kb.md                          # [协作] 多 Agent 实时共享经验网络（私有数据仓 + 零依赖 MCP）
     │   ├── frontends/                                  # [L2 开放扩展区] 前端 DSL / IR / CCEC-LLVM 适配手册
     │   │   ├── README.md                               #      两层架构总览与适配层状态表
     │   │   ├── _TEMPLATE.md                            #      新增前端/编译器适配层标准模板
@@ -94,7 +95,9 @@ ascend-kernel-opt-skill/
     │   ├── discover_cann_sdk.sh                        # 一键探测 CANN 头文件、reg_compute、CCEC/LLVM 工具与核心数
     │   ├── probe_hbm_ceiling.py                        # 实测目标卡真实 HBM memcpy 带宽墙与 L2 带宽墙
     │   ├── check_roofline.py                           # 快速计算 OI / OI_ridge / MFU / MBU / 主瓶颈判定
-    │   └── profile_pipe_utilization.py                 # 采集或离线解析 (--csv) PipeUtilization 7 项核心流水线占比
+    │   ├── profile_pipe_utilization.py                 # 采集或离线解析 (--csv) PipeUtilization 7 项核心流水线占比
+    │   ├── kb_sync.py                                  # 零依赖实时经验引擎（SQLite FTS5 中英检索 + 证据/脱敏门禁 + 无冲突 Git 同步）
+    │   └── kb_mcp_server.py                            # 零依赖双模 MCP Server（stdio / streamable-http，跨异构 Agent 实时读写）
     └── examples/
         ├── README.md                                   # 按前端分层组织的模板索引
         └── ascendc/                                    # AscendC 脱敏实战代码与 dav-3510 编译脚本
@@ -127,6 +130,28 @@ ascend-kernel-opt-skill/
 | L3 融合算子（Prefill 16K + Clamp） | 3 级 L2 Wave 锁定 + AVE SIMD 6-op BF16 clamp + 2-stream ILP | Prefill 达 `1154 GB/s`（`82.5%` HBM 实测墙），Clamp 路径加速 **`17.38×`**，Decode 压至 **`13.8 µs`** |
 | 小外轴 Einsum / 融合归一化 | 弃 Cube 转纯 AIV 融合 + `AscendC::Reg::Duplicate` 消 `V_S` | 突破 6.25% 补零陷阱，大例达 `120%+` MBU（L2 命中） |
 | 访存受限散列/查找/扫描 | 纯 AIV 单 Kernel + 分块 Blelloch 扫描 / 连续 Burst 合并 | L2 常驻高达 `2.8+ TB/s`，小例延迟压缩至 `2–6 µs` Launch 地板 |
+
+---
+
+## 多 Agent 实时共享经验网络（代码与数据解耦）
+
+想把组内多台隔离服务器 / 容器上的不同 AI Agent（Antigravity、Claude Code、Codex、OpenCode、Cursor）连成**实时读写共享经验网络**，同时避免比赛/业务算子技巧泄露到公开仓库？
+
+本仓库内置**零外部依赖**（纯 Python 3.8+ 标准库）的 `kb_sync.py` + `kb_mcp_server.py`，支持 **代码（本公开仓）与实时数据（团队极简私有 Git 仓）解耦**：
+- **零合并冲突**：每条经验写入唯一时间戳文件（`live/cards/`），同行复现/质疑追加到 `live/verifications/`，算子进度看板按作者分片（`live/board/<op>/<author>.json`）。
+- **免开端口、免疫目录隔离**：默认走本地 `stdio` MCP + 私有远程 Git（GitCode / GitHub Private / 内网 Git），也支持一键切换 `--transport http` 中心模式。
+- **防污染门禁**：自动校验精度/冷 L2 证据并拦截个人路径与密钥。
+
+```bash
+# 1) 组长一次性初始化私有数据仓并推远端
+python3 skills/ascend-kernel-opt/scripts/kb_sync.py init-kb \
+  --path ~/ascend-team-kb --remote <private-git-url> --author <handle>
+
+# 2) 每位队友一键安装 Skill、绑定私有数据仓并输出对应 Agent 的 MCP 配置
+./install.sh --symlink --all --kb-repo ~/ascend-team-kb --author <handle> --print-mcp
+```
+
+完整架构、MCP 工具列表与定时蒸馏流程详见 [`references/07-team-live-kb.md`](./skills/ascend-kernel-opt/references/07-team-live-kb.md)。
 
 ---
 

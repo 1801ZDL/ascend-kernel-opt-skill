@@ -28,6 +28,7 @@ Load **only** the reference document(s) needed for your current phase and progra
 | Universal algorithmic/tiling patterns (FP16-pair Cube, L2 wave lock, pure-AIV decode, 6-op BF16 tanh, 2D balance) | [04-optimization-patterns.md](./references/04-optimization-patterns.md) & [patterns/](./references/patterns/README.md) |
 | Hardware/geometry/sync/benchmark pitfalls (`16×16×16` padding, `einsum` BMM vs GEMM, `V_MTE2` races, warm-only traps) | [05-pitfalls-and-sync-rules.md](./references/05-pitfalls-and-sync-rules.md) |
 | Real-world benchmarks & iteration post-mortems (10 CANNBench operators + L3 fused iHC V1→V10) | [06-case-studies.md](./references/06-case-studies.md) & [case-studies/](./references/case-studies/README.md) |
+| **Team Live KB & Multi-Agent Sync** (real-time shared wins, dead ends, pitfalls, operator board via MCP/CLI) | [07-team-live-kb.md](./references/07-team-live-kb.md), [kb_mcp_server.py](./scripts/kb_mcp_server.py) & [kb_sync.py](./scripts/kb_sync.py) |
 
 ### Layer 2: Frontend, DSL, IR & Compiler Adapters
 | Target Layer | Reference Document / Discovery Tool |
@@ -85,6 +86,20 @@ Stop polishing the hot loop once the dominant pipe hits realistic physical ceili
 - Memory-Bound (large): achieved BW `>= 80%–95%` of card `memcpy` ceiling (or L2-resident `MBU > 100%`)
 - Vector-ALU-Bound (transcendentals): `>= 75%–88%` of ALU peak (`13.52 TOPS`)
 - Tiny shapes (`t_min < 2 µs`): latency compressed to `2–6 µs` Launch floor (`10–15 µs` for multi-stage fused ops).
+
+---
+
+## Live Team Experience Sync (When Connected to Team KB MCP or `ASCEND_KB_REPO`)
+
+If `kb_*` MCP tools are available (or `ASCEND_KB_REPO` is configured for `./scripts/kb_sync.py`), treat the team KB as shared real-time memory across all teammates' agents:
+- **Before Step 0 / starting an operator**: Call `kb_playbook(frontend=...)` (1-call live recipe sheet) + `kb_recent(hours=24)` + `kb_board(action="read", operator=...)` to inherit teammates' proven methods and skip dead ends.
+- **At Step 3 (bottleneck or compiler/accuracy error)**: Call `kb_playbook(frontend=..., bottleneck=...)` or `kb_search(query=<pipe or error>)` (returns `actionable_recipe`, `cross_operator_cards`, and `board_hints` inline — rarely needs multiple `kb_get` calls).
+- **After Step 4 (verified result)**:
+  - Iterative tuning on the same operator → overwrite `kb_board(action="update", ...)` (1 file per author; don't emit a card for every minor tweak).
+  - Confirmed milestone `COLD` speedup (`>= 3%` or new DSL unlock, `accuracy_pass=true`) → `kb_publish(type="win", actionable_recipe=..., ...)` (pass `supersedes=["<old_card_id>"]` when replacing an older card so superseded cards auto-hide).
+  - Disproven hypothesis / regression (`>= 2` iterations) → `kb_publish(type="dead_end", ...)` (saves every teammate tokens).
+  - CANN / BiSheng / TileLang / sync hazard + workaround → `kb_publish(type="pitfall"|"compiler_trick", ...)`.
+  - Reproduced or refuted a teammate's card → `kb_verify(card_id=..., verdict="reproduced"|"disputed"|"obsolete", ...)`. Never include personal paths or tokens.
 
 ---
 

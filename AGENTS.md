@@ -17,7 +17,7 @@ AI agents load `SKILL.md` into context on every matching task. **Never bloat `SK
 | `skills/ascend-kernel-opt/references/patterns/` | **L1 Drop-in** | New language-agnostic optimization patterns | Copy `_TEMPLATE.md` -> `<NN>-<kebab-name>.md` + 1 row in `patterns/README.md`. |
 | `skills/ascend-kernel-opt/references/case-studies/` | **L1 Drop-in** | New operator optimization post-mortems (wins + dead ends!) | Copy `_TEMPLATE.md` -> `<op-name>.md` + 1 row in `case-studies/README.md`. |
 | `skills/ascend-kernel-opt/references/frontends/` | **L2 Adapters** | Frontend / DSL / IR / CCEC-LLVM guides (`ascendc.md`, `ccec-llvm.md`, `triton-ascend.md`, `npu-ir.md`, `tilelang.md`, `opentile.md`) | Fill existing starter templates or copy `_TEMPLATE.md` for a new layer; update `frontends/README.md`. |
-| `skills/ascend-kernel-opt/scripts/` | Shared Tools | Diagnostic, Roofline, ceiling-probe, and PMU profiling helpers | Portable bash / Python stdlib (+ lazy `torch_npu`); must pass `--help` without NPU. |
+| `skills/ascend-kernel-opt/scripts/` | Shared Tools | Diagnostic, Roofline, ceiling-probe, PMU profiling, and zero-dep Team Live KB / MCP engine (`kb_sync.py`, `kb_mcp_server.py`) | Portable bash / Python stdlib (+ lazy `torch_npu`); must pass `--help` without NPU. |
 | `skills/ascend-kernel-opt/examples/<frontend>/` | **L2 Templates** | Sanitized, self-contained code/IR/build templates per layer | Zero personal paths or proprietary symbols. |
 
 ---
@@ -53,6 +53,8 @@ python3 skills/ascend-kernel-opt/scripts/check_roofline.py \
   --flops 9e8 --bytes 5.8e8 --time-us 570 --pipe vec-alu
 python3 skills/ascend-kernel-opt/scripts/probe_hbm_ceiling.py --help >/dev/null
 python3 skills/ascend-kernel-opt/scripts/profile_pipe_utilization.py --help >/dev/null
+python3 skills/ascend-kernel-opt/scripts/kb_sync.py --help >/dev/null
+python3 skills/ascend-kernel-opt/scripts/kb_mcp_server.py --help >/dev/null
 ```
 
 Also add a 1-line entry to `CHANGELOG.md`.

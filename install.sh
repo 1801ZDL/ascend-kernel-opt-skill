@@ -28,6 +28,9 @@ SKILL_SRC="${SCRIPT_DIR}/skills/${SKILL_NAME}"
 
 MODE_SYMLINK=0
 MODE_UNINSTALL=0
+MODE_PRINT_MCP=0
+KB_REPO_PATH=""
+KB_AUTHOR=""
 TARGETS=()
 PLUGIN_TARGETS=()
 
@@ -43,6 +46,11 @@ Targets (default if none specified: --global):
   --codex           Install skill to ~/.codex/skills/
   --all             Install to --global, --agy-plugin, --claude, and --codex
   --target <dir>    Install skill into a custom skills directory (<dir>/ascend-kernel-opt)
+
+Team Live KB / MCP Options (Option A: private data repo decoupled from skill repo):
+  --kb-repo <dir>   Bind your cloned private team KB repo (~/.config/ascend-kernel-opt/config.json)
+  --author <name>   Set your contributor handle for live team KB cards and board shards
+  --print-mcp       Print ready-to-paste MCP server configs for Antigravity, Claude Code, Codex, OpenCode, Cursor
 
 Options:
   --symlink         Create symlinks back to this repo instead of copying (ideal for live development)
@@ -70,6 +78,23 @@ while [[ $# -gt 0 ]]; do
       fi
       TARGETS+=("$1")
       ;;
+    --kb-repo)
+      shift
+      if [[ $# -eq 0 ]]; then
+        echo "[ERROR] --kb-repo requires a directory path" >&2
+        exit 1
+      fi
+      KB_REPO_PATH="$1"
+      ;;
+    --author)
+      shift
+      if [[ $# -eq 0 ]]; then
+        echo "[ERROR] --author requires a contributor handle" >&2
+        exit 1
+      fi
+      KB_AUTHOR="$1"
+      ;;
+    --print-mcp)   MODE_PRINT_MCP=1 ;;
     --symlink)     MODE_SYMLINK=1 ;;
     --uninstall)   MODE_UNINSTALL=1 ;;
     -h|--help)     usage; exit 0 ;;
@@ -130,9 +155,76 @@ for parent in "${PLUGIN_TARGETS[@]}"; do
   install_item "${SCRIPT_DIR}" "${parent}" "${PLUGIN_NAME}"
 done
 
+print_mcp_configs() {
+  local mcp_script="${SKILL_SRC}/scripts/kb_mcp_server.py"
+  local kb_display="${KB_REPO_PATH:-/path/to/your-private-team-kb}"
+  if [[ -n "${KB_REPO_PATH}" && -d "${KB_REPO_PATH}" ]]; then
+    kb_display="$(cd "${KB_REPO_PATH}" && pwd)"
+  fi
+
+  cat <<EOF
+
+=== Team Live KB MCP Configuration (Zero-Dependency Python Stdio) ===
+
+1) Antigravity (mcp_config.json) / Cursor (.cursor/mcp.json) / Claude Desktop:
+{
+  "mcpServers": {
+    "ascend-kernel-opt-kb": {
+      "command": "python3",
+      "args": ["${mcp_script}"],
+      "env": {
+        "ASCEND_KB_REPO": "${kb_display}"
+      }
+    }
+  }
+}
+
+2) Claude Code (one-liner):
+  claude mcp add ascend-kernel-opt-kb -e ASCEND_KB_REPO="${kb_display}" -- python3 "${mcp_script}"
+
+3) Codex (~/.codex/config.toml):
+[mcp_servers.ascend-kernel-opt-kb]
+command = "python3"
+args = ["${mcp_script}"]
+[mcp_servers.ascend-kernel-opt-kb.env]
+ASCEND_KB_REPO = "${kb_display}"
+
+4) OpenCode (opencode.json):
+{
+  "mcp": {
+    "ascend-kernel-opt-kb": {
+      "type": "local",
+      "command": ["python3", "${mcp_script}"],
+      "environment": {
+        "ASCEND_KB_REPO": "${kb_display}"
+      }
+    }
+  }
+}
+EOF
+}
+
 if [[ "${MODE_UNINSTALL}" -eq 0 ]]; then
+  if [[ -n "${KB_REPO_PATH}" ]]; then
+    echo ""
+    echo "Configuring live team KB pointer..."
+    CFG_ARGS=(configure --kb-repo "${KB_REPO_PATH}")
+    if [[ -n "${KB_AUTHOR}" ]]; then
+      CFG_ARGS+=(--author "${KB_AUTHOR}")
+    fi
+    python3 "${SKILL_SRC}/scripts/kb_sync.py" "${CFG_ARGS[@]}"
+  fi
+
+  if [[ "${MODE_PRINT_MCP}" -eq 1 ]]; then
+    print_mcp_configs
+  fi
+
   echo ""
   echo "Done! Your AI agent will automatically discover '${SKILL_NAME}' on Ascend kernel tasks."
   echo "Quick check on an Ascend NPU host:"
   echo "  bash \"${SKILL_SRC}/scripts/discover_cann_sdk.sh\""
+  if [[ "${MODE_PRINT_MCP}" -eq 0 ]]; then
+    echo "To connect this agent to your team's private live experience KB via MCP:"
+    echo "  ./install.sh --kb-repo <cloned-private-kb-dir> --author <handle> --print-mcp"
+  fi
 fi
