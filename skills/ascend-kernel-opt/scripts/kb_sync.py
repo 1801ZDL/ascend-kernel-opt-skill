@@ -42,8 +42,8 @@ LAST_PULL_FILE = ".kb_last_pull"
 DEFAULT_PULL_TTL_SEC = 15
 
 VALID_CARD_TYPES = ("win", "dead_end", "pitfall", "compiler_trick", "pattern")
-VALID_VERDICTS = ("reproduced", "disputed", "obsolete")
-ALL_VERDICTS = ("reproduced", "disputed", "obsolete", "superseded")
+VALID_VERDICTS = ("reproduced", "disputed", "obsolete", "promoted")
+ALL_VERDICTS = ("reproduced", "disputed", "obsolete", "superseded", "promoted")
 HIDDEN_BY_DEFAULT_STATUSES = ("superseded", "obsolete")
 VALID_FRONTENDS = (
     "tilelang",
@@ -456,7 +456,11 @@ def git_commit_and_push(
 
     last_err = ""
     for attempt in range(1, max_retries + 1):
-        push_res = _run_git(kb_repo, ["push", "-u", "origin", branch], timeout=30)
+        push_cmd = ["push", "-u", "origin", branch]
+        if attempt >= 2:
+            # Fall back to HTTP/1.1 on retries to ride out transient TLS/HTTP2 resets
+            push_cmd = ["-c", "http.version=HTTP/1.1", *push_cmd]
+        push_res = _run_git(kb_repo, push_cmd, timeout=30)
         if push_res.returncode == 0:
             (kb_repo / LAST_PULL_FILE).write_text(f"{time.time():.3f}\n", encoding="utf-8")
             rev_after = _run_git(kb_repo, ["rev-parse", "--short", "HEAD"], timeout=5)
@@ -468,14 +472,16 @@ def git_commit_and_push(
                 "attempts": attempt,
             }
         last_err = push_res.stderr.strip() or push_res.stdout.strip()
-        # Likely non-fast-forward due to concurrent teammate push: rebase & retry
-        time.sleep(random.uniform(0.15, 0.75))
-        fetch = _run_git(kb_repo, ["fetch", "--quiet", "origin"], timeout=25)
+        # Backoff handles both concurrent teammate pushes and transient TLS handshakes
+        time.sleep(min(4.0, 0.4 * attempt) + random.uniform(0.1, 0.5))
+        fetch = _run_git(kb_repo, ["-c", "http.version=HTTP/1.1", "fetch", "--quiet", "origin"], timeout=25)
         if fetch.returncode != 0:
             continue
         pull = _run_git(
             kb_repo,
             [
+                "-c",
+                "http.version=HTTP/1.1",
                 "-c",
                 f"user.name={git_name}",
                 "-c",
@@ -1084,6 +1090,7 @@ def _aggregate_verifications(con: sqlite3.Connection, card_id: str, base_status:
     reproduced_by: set[str] = set()
     disputed_by: set[str] = set()
     obsolete_by: set[str] = set()
+    promoted_by: set[str] = set()
     superseded_by_ids: List[str] = []
     items: List[Dict[str, Any]] = []
     for r in rows:
@@ -1095,12 +1102,14 @@ def _aggregate_verifications(con: sqlite3.Connection, card_id: str, base_status:
             disputed_by.add(who)
         elif v == "obsolete":
             obsolete_by.add(who)
+        elif v == "promoted":
+            promoted_by.add(who)
         elif v == "superseded":
             sup_id = (r["superseded_by"] or "").strip()
             superseded_by_ids.append(sup_id or who)
         items.append(dict(r))
 
-    if base_status == "promoted":
+    if base_status == "promoted" or promoted_by:
         eff_status = "promoted"
     elif superseded_by_ids:
         eff_status = "superseded"
@@ -2361,6 +2370,7 @@ def kb_archive(
                 "moves": [{"from": s, "to": d} for s, d in moves],
             }
 
+        exact_moved_paths: List[str] = []
         for src_rel, dst_rel in moves:
             src = repo / src_rel
             dst = repo / dst_rel
@@ -2368,11 +2378,15 @@ def kb_archive(
                 continue
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dst))
+            exact_moved_paths.extend([src_rel, dst_rel])
+
+        if not exact_moved_paths:
+            return {"ok": True, "dry_run": False, "archived_count": 0, "moved_files_count": 0, "archived_cards": []}
 
         who = resolve_author(author, repo)
         git_res = git_commit_and_push(
             repo,
-            ["live", "archive"],
+            exact_moved_paths,
             f"chore(kb): archive {len(archived_cards)} superseded/obsolete cards [{who}]",
             author=who,
             push=push,
@@ -2388,6 +2402,45 @@ def kb_archive(
             "active_counts": counts,
             "git": git_res,
         }
+
+
+def kb_save_digest(
+    *,
+    content: str,
+    date_str: Optional[str] = None,
+    author: Optional[str] = None,
+    kb_repo: Optional[Path] = None,
+    push: bool = True,
+    allow_public_upstream: bool = False,
+) -> Dict[str, Any]:
+    """Safely save & push a dated curation digest under digests/YYYY-MM-DD.md holding repo_lock."""
+    repo = kb_repo or resolve_kb_repo()
+    if repo is None:
+        raise RuntimeError("No live KB repo configured.")
+    sec_errors = scan_sensitive({"content": content})
+    if sec_errors:
+        return {"ok": False, "errors": sec_errors}
+
+    day = (date_str or dt.datetime.now().strftime("%Y-%m-%d")).strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        return {"ok": False, "errors": [f"Invalid date_str {day!r}; expected YYYY-MM-DD."]}
+
+    with repo_lock(repo):
+        check_write_allowed(repo, allow_public_upstream=allow_public_upstream)
+        who = resolve_author(author or "curator", repo)
+        digests_dir = repo / "digests"
+        digests_dir.mkdir(parents=True, exist_ok=True)
+        out_path = digests_dir / f"{day}.md"
+        out_path.write_text(content.rstrip() + "\n", encoding="utf-8")
+        rel = out_path.relative_to(repo).as_posix()
+        git_res = git_commit_and_push(
+            repo,
+            [rel],
+            f"docs(digest): daily KB curation report {day} [{who}]",
+            author=who,
+            push=push,
+        )
+        return {"ok": True, "rel_path": rel, "abs_path": str(out_path), "git": git_res}
 
 
 # ---------------------------------------------------------------------------
@@ -2524,11 +2577,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_arch = sub.add_parser("archive", help="Move superseded/obsolete/promoted cards out of live/ into archive/YYYY-MM/")
     p_arch.add_argument("--statuses", default="superseded,obsolete,promoted", help="Comma-separated statuses to archive")
-    p_arch.add_argument("--older-than-days", type=float, default=0.0, help="Only archive cards older than N days (default: 0 = all matching)")
+    p_arch.add_argument("--older-than-days", type=float, default=2.0, help="Grace window in days before archiving (default: 2.0 for 24x7 concurrency safety; pass 0 for immediate)")
     p_arch.add_argument("--dry-run", action="store_true", help="Preview files to archive without moving anything")
     p_arch.add_argument("--author", help="Contributor handle for the archive commit")
     p_arch.add_argument("--no-push", action="store_true", help="Commit locally without git push")
     p_arch.add_argument("--allow-public-upstream", action="store_true")
+
+    p_sd = sub.add_parser("save-digest", help="Lock-safely write and push digests/YYYY-MM-DD.md into the private KB repo")
+    p_sd.add_argument("--date", help="Date YYYY-MM-DD (defaults to local today)")
+    p_sd.add_argument("--file", help="Markdown file to save (reads stdin if omitted)")
+    p_sd.add_argument("--author", default="curator")
+    p_sd.add_argument("--no-push", action="store_true")
+    p_sd.add_argument("--allow-public-upstream", action="store_true")
 
     return ap
 
@@ -2732,6 +2792,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 statuses=statuses,
                 older_than_days=args.older_than_days,
                 dry_run=args.dry_run,
+                author=args.author,
+                kb_repo=explicit_repo,
+                push=not args.no_push,
+                allow_public_upstream=args.allow_public_upstream,
+            )
+            _print_output(res, args.as_json)
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "save-digest":
+            content = Path(args.file).read_text(encoding="utf-8") if args.file else sys.stdin.read()
+            res = kb_save_digest(
+                content=content,
+                date_str=args.date,
                 author=args.author,
                 kb_repo=explicit_repo,
                 push=not args.no_push,
