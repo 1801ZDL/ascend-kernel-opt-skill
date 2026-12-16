@@ -73,3 +73,9 @@
 
 ### 坑 11：严禁只在热 L2（WARM）下做优化决策
 - 中大 Shape（如 `T = 1024..16384`）在真实大模型推理/训练中前一层输出早已把 L2 冲刷干净；若不做 `≥ 160 MiB` 显存零化清 L2（`L2-Flush COLD`），很多会引发 L2 Thrashing 的烂改动在 `WARM` 下看似变快、一上真实冷负载反而大幅倒退！
+
+### 坑 12：CANN 9.2 BiSheng `RegTensor` 溢出（`> 32` VReg）或运行期数组索引触发 `Unsupported Inst must be hoisted`
+- **现象**：在 CANN 9.2 (`bisheng --npu-arch=dav-3510`) 上使用 `AscendC::Reg` 寄存器级计算时，若同时存活的 `RegTensor` 超过 32 个 VReg（例如宽行 `Width=512` 同时持有多组 8 块权重与激活），或对 `RegTensor` 数组使用运行期变量索引循环，后端会直接崩溃并报错 `Unsupported Inst must be hoisted`。
+- **解法**：
+  1. 将超出寄存器预算的中间/权重分片落到极小的片上 UB scratch（如 `2 KB`），严格把活跃 `RegTensor` 压在 32 VReg 以内；
+  2. 将 `RegTensor` 数组循环改为 **C++17 `if constexpr` 编译期展开**，消除运行期寄存器索引（零 `-mllvm` 依赖，冷编译零告警）。

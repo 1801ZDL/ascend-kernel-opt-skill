@@ -4,6 +4,8 @@ All notable changes to `ascend-kernel-opt-skill` will be documented in this file
 
 ## [Unreleased]
 
+- Documented CANN 9.2 BiSheng `>32 VReg` / runtime `RegTensor` indexing pitfall (`Unsupported Inst must be hoisted` + UB scratch / `if constexpr` fix) in `references/05-pitfalls-and-sync-rules.md`, and hardened `kb_sync.py` with HTTP/1.1 fetch/push retry, 48h archive grace window, append-only `promoted` verdict, and lock-safe `save-digest`.
+
 - Added **Team Live KB & Multi-Agent MCP Network** (Option A: code & private data decoupled, zero external Python dependencies):
   - `scripts/kb_sync.py`: append-only conflict-free `live/cards/`, `live/verifications/`, and author-sharded `live/board/` storage; English + Chinese SQLite FTS5 search (with inline `actionable_recipe`, automatic `cross_operator_cards` fallback, and live `board_hints`); `kb_playbook` dynamic `frontend x bottleneck` recipe sheet; evidence & sanitization gates; automatic TTL-throttled `git pull` and rebase-retry `git push`; `supersedes` replacement chains with default obsolete filtering; `archive` compaction and `distill-report` curation digest.
   - `scripts/kb_mcp_server.py`: dual-mode MCP JSON-RPC 2.0 server (`stdio` default + optional `http` hub) exposing `kb_playbook`, `kb_search`, `kb_get`, `kb_recent`, `kb_publish`, `kb_verify`, `kb_board`, and `kb_sync_status`.

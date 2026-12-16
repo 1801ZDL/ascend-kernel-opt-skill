@@ -353,11 +353,20 @@ def git_pull_if_due(
 
     branch = _get_git_branch(kb_repo)
     try:
-        fetch = _run_git(kb_repo, ["fetch", "--quiet", "origin"], timeout=25)
-        if fetch.returncode != 0:
+        fetch = None
+        for attempt in range(1, 4):
+            fetch_cmd = ["fetch", "--quiet", "origin"]
+            if attempt >= 2:
+                fetch_cmd = ["-c", "http.version=HTTP/1.1", *fetch_cmd]
+            fetch = _run_git(kb_repo, fetch_cmd, timeout=25)
+            if fetch.returncode == 0:
+                break
+            time.sleep(0.4 * attempt + random.uniform(0.05, 0.3))
+        if fetch is None or fetch.returncode != 0:
+            err_txt = fetch.stderr.strip() if fetch else "unknown"
             return {
                 "synced": False,
-                "warning": f"git fetch failed (working with local cache): {fetch.stderr.strip()}",
+                "warning": f"git fetch failed (working with local cache): {err_txt}",
             }
         if not _remote_branch_exists(kb_repo, branch):
             stamp_file.write_text(f"{time.time():.3f}\n", encoding="utf-8")
@@ -367,6 +376,8 @@ def git_pull_if_due(
         pull = _run_git(
             kb_repo,
             [
+                "-c",
+                "http.version=HTTP/1.1",
                 "-c",
                 f"user.name={pull_author}",
                 "-c",
