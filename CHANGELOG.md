@@ -4,6 +4,12 @@ All notable changes to `ascend-kernel-opt-skill` will be documented in this file
 
 ## [Unreleased]
 
+- Distilled 24 hardware-verified `dav-3510` / CANN 9.2 lessons across Layer-1 core manuals and Layer-2 adapters (2026-12-17 curation):
+  - `references/05-pitfalls-and-sync-rules.md` (Pitfalls 13–20): `MIX_AIC_1_2` asymmetric `sub=1` early-return delayed `507035`, `icache_preload(N)` `.text`-end clamp, multi-SKU `ffts_cross_core_sync` 1-wave `sync_core_cap`, L2 `CacheMode` rules (`load_l2_cache_mode(6)` drop, `CACHE_MODE_PERSISTENT` regression, `CACHE_MODE_DISABLE` alignment/size guard), power-of-2 core count & 8 KB stride L2 bank lockstep fix, 5+ upfront `MTE2` NoC livelock / `rtError=507028` / `vexp(bf16)`, `PIPE_V <-> PIPE_S` sync & `__simd_vf__` scalar UB `5×` stall, and CANN 9.2 BiSheng AVE/`__VEC_SCOPE__` compiler traps.
+  - `references/04-optimization-patterns.md` (Patterns 9–10): `>128 MiB` global 2-phase zero-aliasing L2 split (`TStoreL2Hint=1/4` + `60 KB × 4` UB + stagger) and multi-SKU (`56/64/72 AIV`) core-cap + `MTE2 || MTE3` overlap lower-bound diagnostic.
+  - `references/frontends/ccec-llvm.md`: populated §3.2–§3.4 with pure-SIMD `+93 KB` UB headroom, adjacent-column L2 striping, slim 4 KB page-aligned `.o` / `-fno-jump-tables` build hygiene, selective clone flags, and 3 BiSheng `__simd_vf__` compiler ICE workarounds.
+  - `references/frontends/tilelang.md`: upgraded from Open Template to Active Starter with signed `T.simd.vci` + `T.reinterpret` `vgather2` workaround, `SimdVF` exact FP32 reciprocal + `lcm(w,64)` periodicity, and `dav-3510` hoist traps.
+
 - Added **3-repo Freshness Radar, Heartbeat Sync & Safe Skill Auto-Update** across `kb_sync.py`, `kb_mcp_server.py`, `SKILL.md`, `install.sh`, and `scripts/auto_sync_repos.sh`:
   - Strictly read-only `git fetch` radar (5-min TTL) for optional companion `kernel_repo`, surfacing compact `repo_updates` alerts in `kb_board`/`kb_recent`/`kb_playbook`/`kb_sync_status` only when `origin/main` advances (zero extra tokens when up to date, never touches dirty worktrees).
   - Safe lossless `--ff-only` auto-update for clean `skill_repo` checkouts on `main` (with `ASCEND_AUTO_UPDATE_SKILL=0` opt-out) plus optional background cron installer (`./install.sh --kernel-repo ... --install-cron` -> `scripts/auto_sync_repos.sh`).

@@ -117,14 +117,43 @@ For readable LLVM IR, set `LLVM_READER_SDK` to a CANN **9.2.0-beta.2** installat
 - *[TODO: Verified pre/post-optimization dump flags and direct assembly emission]*
 - *[TODO: How to spot register/UB spills, scalarized loops, or unwanted implicit `pipe_barrier` instructions in IR/ASM]*
 
-### 3.2 Direct CCEC Intrinsic Patterns (Bypassing AscendC Wrapper Overhead)
-- *[TODO: Minimal pure-CCEC kernel skeleton (`__global__ __aicore__`) + explicit `set_flag` / `wait_flag` / `pipe_barrier`]*
-- *[TODO: Direct `dav-3510` SIMT / FP8 / FP4 intrinsic usage from `__clang_cce_simt_dav3510_intrinsic.h`]*
+### 3.2 Direct CCEC Memory, UB & Fusion Patterns (`dav-c310-vec`)
 
-### 3.3 LLVM Optimization Flags & Pass-Level Tuning (`-mllvm ...`, `bisheng-tune`)
-- *[TODO: Verified `-mllvm` flags, alias analysis (`--cce-aicore-enable-dynamic-aa`), unrolling, and scheduling hints with measured A/B deltas]*
+Silicon-verified rules when authoring direct CCEC (`__global__ __aicore__`) kernels on `dav-c310-vec` (CANN 9.1–9.2):
+
+1. **Pure-SIMD Unlocks `+93 KB` Extra Safe UB**: Dropping `__simt_vf__` when pure SIMD + DMA suffices eliminates the 1024-thread SIMT stack reserve, expanding safe UB payload from **`~152 KB` to `~245 KB`** (`+61%` tile capacity).
+2. **Adjacent-Column L2 Cacheline Striping (`2.3×–2.5×` over Static Slicing)**: On wide 2D operations, schedule cores via adjacent strided striping (`g = pid; g += cores`, avoiding inner-loop `/,%`) so all 56/64 cores coalesce onto shared 128B/512B L2 cachelines rather than thrashing disjoint static blocks.
+3. **Large Non-Reused 64-Bit Overwrites**: Use `__builtin_cce_stg_uncache_b64` (`L2_HINT=0`, ILP4) to avoid L2 write-allocate pollution on large write-only 64-bit stores.
+4. **Tiered `__simd_vf__` FP16/BF16 Fusion & Zero-Workspace Launch**:
+   - On small per-core footprints (`<= 44 KB/core` BF16), `UNPK_B16/PK_B32 + vmadd` minimizes latency; on large footprints (`>= 4 MB` BF16), switch to `128-lane NORM + asc_or`; use `vexpdif(f16)` whenever shift is exact FP16;
+   - Pair `rtDevBinaryRegister(ELF_AIVEC)` with a compact 48B zero-workspace `rtKernelLaunch` struct (via a C++ runner extension) to minimize host launch overhead.
+
+### 3.3 Build Hygiene, Cold I-Cache Layout & Verified Compiler Flags
+
+1. **Regime-Isolated Ultra-Slim `.o` + 4 KB Page-Aligned Hot Entries**:
+   - Split tiny/launch-sensitive kernels into dedicated slim `.cpp -> .o` modules (`~12–25 KB .text`) instead of monolithic objects that blow cold I-Cache; tag hot kernel entries with `__attribute__((aligned(4096)))` (secondary with `aligned(64)`).
+   - Compile multi-module pure-source trees in parallel:
+     ```bash
+     ccec -x cce --cce-aicore-arch=dav-c310-vec --cce-aicore-only -std=c++17 -O3 -c kernel.cpp -o kernel.o
+     ```
+2. **Standalone `.o` Hygiene (`Machine 0x1029`, Zero `.rodata`/`.rela.text`)**:
+   - Compile with `--npu-arch=dav-3510 --aicore-only -O2/-O3 -Werror -fno-jump-tables`.
+   - Replace dense `switch` statements and runtime-indexed `static const` tables with `if/else`, templates, or `uint64_t` bitfield LUTs; verify empty `.rodata`/`.rela.text` via `llvm-objdump -h`.
+3. **Selective Clone & Long-Branch Flags**:
+   - Apply `-mllvm -cce-aicore-function-stack-size=16000 -mllvm -cce-aicore-record-overflow=false --cce-clone-function=performance` **ONLY to lean zero-loop small-shape kernels** (excluding high-register and loop kernels prevents I-Cache bloat and regressions).
+   - Apply `--cce-long-scbz=true` selectively to large BiSheng kernels that require long-range branch encoding (avoid applying globally to tiny hot kernels).
 
 ### 3.4 CCEC / LLVM Pitfalls & Compiler Bugs
+
+#### Silicon-Verified `dav-c310-vec` CCEC & BiSheng Traps (CANN 9.2)
+1. **3 BiSheng `__simd_vf__` Compiler ICE Triggers & Safe Workarounds**:
+   - **Dual loop induction vars** → keep a single induction variable `p` and derive `t = p * 2` inside the loop body;
+   - **Scalar `static_cast<half>(f)` inside `__simd_vf__`** → replace with `vbr` + `vfcvt`;
+   - **Dynamic float ternary argument into `vmuls`** → replace with ordered `if/else` passing literal constants.
+2. **Non-32B-Aligned 2D MTE2/MTE3 Triggers `rtError=507035`**: Never issue 2D `MTE2`/`MTE3` when row byte stride is not 32B-aligned; fall back to SIMT or 1D/padded copies.
+3. **Unsupported Builtins & Raw Vector Register ICEs**: On `ccec 15.0.5`, avoid raw `vlds/vsts/vcvt/vadd` register builtins under `-D__DAV_C310__` (triggers backend split ICE), and do not call `__builtin_cce_stg_cache_b16` (unsupported; use standard L2 store).
+4. **Explicit `PIPE_V -> PIPE_S` Ordering**: `wait_flag(PIPE_V, PIPE_MTE3)` stalls `PIPE_MTE3` **only** — it does **NOT** block scalar `PIPE_S` from reading UB written by `PIPE_V/VF` or reissuing `MTE2` to the same UB address. Always insert explicit `set_flag(PIPE_V, PIPE_S)` + `wait_flag(PIPE_V, PIPE_S)`.
+5. **Python `rt.launch` Lifetime & Stream Hygiene**: Keep all temporary input/output/workspace tensors in a `keep_alive` list across launch and fetch `torch.npu.current_stream().npu_stream` fresh on every call to prevent GC/stream-mismatch `507035` crashes.
 
 **Verify which device image runs in each experiment.** Record the device compiler and target, the host build and runtime environment, and the image that the launcher loads. If the build embeds or packages device objects, compare the rebuilt object with the device image extracted from the deployed library or wheel. If the ELF bytes differ, inspect device `.text` and kernel metadata and check the launch ABI, including argument widths and order, kernel symbol, and grid. When an optimization depends on changed code generation, confirm the expected instruction change before interpreting the timing. For deployment from source, repeat the build check with the deployment toolchain.
 

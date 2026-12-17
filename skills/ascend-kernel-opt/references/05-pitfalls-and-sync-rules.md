@@ -79,3 +79,46 @@
 - **解法**：
   1. 将超出寄存器预算的中间/权重分片落到极小的片上 UB scratch（如 `2 KB`），严格把活跃 `RegTensor` 压在 32 VReg 以内；
   2. 将 `RegTensor` 数组循环改为 **C++17 `if constexpr` 编译期展开**，消除运行期寄存器索引（零 `-mllvm` 依赖，冷编译零告警）。
+
+---
+
+## 4. `dav-3510` 深水区硬件、L2 缓存与编译器踩坑（实机验证）
+
+### 坑 13：`MIX_AIC_1_2` + `dynUBufSize` 下 `sub=1` 早退导致「下一个核」延迟报 `rtError=507035`
+- **现象**：在带 `ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE` 启动的 `KERNEL_TYPE_MIX_AIC_1_2` 融合核中，若 AIV `sub=1` 直接早退（`if (GetSubBlockIdx() != 0) return;`）而 AIC 与 `sub=0` 仍在执行，当前核可能看似通过，但会在**下一个紧随其后的 AIV 核**于 `coreId=1` 触发 `rtError=507035`（`MTE_ERROR_T0_0=0x80000000`）。
+- **铁律**：绝不允许 `sub=1` 脱离 AIC+`sub=0` 提前返回；让 AIC 同时通知两路（如 `CrossCoreSetFlag<4, PIPE_FIX>(5 + b)` 与 `(21 + b)`），`sub=1` 走完对称 `CrossCoreWaitFlag<4, PIPE_V>` 并执行 `PipeBarrier<PIPE_ALL>()` 后再返回（零额外耗时）。
+
+### 坑 14：`icache_preload(N)` 越过已映射 `.text` 尾界触发 `SU_ERROR_T0_0=0x8`（`rtError=507035`）
+- **现象**：对 `< 20 KiB` 的瘦核调用 `icache_preload(5)` 会预取越过已映射设备 `.text` 尾部，引发异步 `SU_ERROR_T0_0=0x8`（`error 259 / rtError=507035`）。
+- **铁律**：先用 `llvm-objdump -h <obj>.o` 查实际 `.text` 字节数，严格钳位 `N <= floor(.text_bytes / 4096)`（例如 `4–8 KiB` 取 `1`、`8–12 KiB` 取 `2`、`12–16+ KiB` 取 `3`）。
+
+### 坑 15：多 SKU 下 `ffts_cross_core_sync` 超过单波物理核数导致 `507014 / 507034` 死锁
+- **现象**：使用 `ffts_cross_core_sync` + `wait_flag_dev` 的核在跨多核 SKU（如 56/64/72 AIV、28/32/36 AIC）按全部核数启动时，若无法装进同一硬件 Wave，会直接触发跨核同步死锁（`507014/507034`）。
+- **铁律**：优先使用零 FFTS 单遍架构；确需 `ffts_cross_core_sync` 时，对启用跨核同步的核实施单波上限（`sync_core_cap`：AIC 若 `reported >= 36` 限 `reported - 1`；AIV 若 `> 64` 限 `64`、`== 64` 限 `62`），所有分支保持对称 `EVENT_ID` 且前后用 `pipe_barrier(PIPE_ALL)` 包裹；非同步核仍放满物理核数。
+
+### 坑 16：`dav-3510` L2 缓存提示三大铁律（严防静默写坏与 20%–30% 倒退）
+1. **严禁使用 `asc_load_l2_cache_mode(6)`（`NOTALLOC_DROP`）**：对非冷刷新（含脏 L2 行）的输入张量会直接丢弃脏行不写回，造成静默零/NaN 损坏！只使用 `0x00/0x01/0x02/0x04/0x05`。
+2. **严禁对 `< 160 MiB` 算子使用 `CacheMode::CACHE_MODE_PERSISTENT`（`TStoreL2Hint=2`）**：实测对 `< 160 MiB` 核及超大流式核均带来 `+13..+41 µs` 稳定倒退。
+3. **`CacheMode::CACHE_MODE_DISABLE`（`TStoreL2Hint=4` / `NOTALLOC_CLEAN`）仅用于大尺寸连续整缓存行写回**：只对 `>= 16 MiB`（特别是 `>= 128–160 MiB` 超过 L2 容量的流式权重/输出）连续对齐写启用；**切忌用于 `< 4 MiB` 或亚缓存行跨步 `DataCopyPad` 写**（依赖 L2 write-allocate 合并碎写，绕过 L2 会触发非合并 HBM RMW 倒退 `+19%..+31%`）。
+
+### 坑 17：2 的幂核数（`64c / 32c`）与 `8 KB` 步长触发 L2 Bank 锁步冲突
+- **现象**：在 56/72 核上表现正常的连续分段搬运核，一迁移到 `64c / 32c`（2 的幂核数），或当每核连续跨度 `cap_bytes = K * tile_bytes` 恰好命中 `8192 B` 整数倍（`32/40/64/128 KB`）时，全核落入同一组 L2 Bank 引发 `+10%..+68%` 尖刺退化。
+- **解法**：
+  - `<= 44 KB/核`：若 `(cap_bytes & 8191) == 0`，将 `tile_elems` 增加 `128` 打破 8 KB 对齐；
+  - `44–256 KB/核`：采用双模分派——一旦检测到 `(eff_cores & (eff_cores - 1)) == 0 || (lc & (lc - 1)) == 0 || (cap_bytes & 8191) == 0`，自动切换 `STRIPED` 交错步进（`e0 = pid * te, step = lc * te`），其余非 2 的幂核数（56c/72c）保持连续分段，可在 64c 上挽回 `7%–24%` 且对 56c/72c 零回退。
+
+### 坑 18：NoC 前置 `MTE2` 活锁、句柄注册上限（`507028`）与 `vexp(bf16)` 硬件边界
+- **NoC DMA 活锁**：单核连续前置发射 `5–6` 个未受控 `MTE2` 突发会触发 `100–576 µs` NoC 活锁；严格将单核在途 `MTE2` 突发数控制在 `<= 2`（2-ahead 流水）。
+- **句柄上限 `rtError=507028`**：单进程注册超过 `~28–64` 个独立 `rtFunctionRegister` 核句柄可能触发 `rtError=507028`，多变体核库需做按需加载或模块/进程隔离。
+- **指令支持边界**：`vexp(bf16)` 在 `dav-3510` 上不可用（属其他代际特性），BF16 指数必须转 FP32 或走受控精度近似。
+
+### 坑 19：标量 `PIPE_S` 读写 UB 同步竞争 & `__simd_vf__` 内标量读 UB `5×` 停顿
+- **同步竞争**：`wait_flag(PIPE_V, PIPE_MTE3)` / `WaitFlag<MTE2_V>` **完全不阻塞标量 `PIPE_S` 读写 UB/SSBUF**！任何热/冷分支一旦通过 `PIPE_S` 读或写 UB，必须显式成对配齐 `PIPE_MTE2 <-> PIPE_S` 与 `PIPE_V <-> PIPE_S` 屏障；连续背靠背复用同一输入 UB 的 `MTE2 -> V -> MTE3` 函数末尾也必须同时配对 `V_MTE2`（不能只留 `MTE3_V`）。
+- **`5.0×` 停顿杀手**：严禁在 `__simd_vf__` 热循环中直接解引用 `__ubuf__` 标量指针喂给 `vmuls / vaxpy`（即使 LLVM IR 零显式 barrier 也会引发 `5.0×` 流水停顿），一律改用 `LoadAlign<DIST_BRC_B32>` / `LoadAlign<DIST_BLK>` / `LoadAlign<DIST_E2B_B32>` 进向量寄存器。
+
+### 坑 20：BiSheng `dav-3510` AVE / `__VEC_SCOPE__` 编译器陷阱清单（CANN 9.2）
+1. **`__VEC_SCOPE__` 内 `if/else` 触发 `errcode 341`**：避免在 `__VEC_SCOPE__` 内写复杂控制流分支，拆为独立 `__aicore__ inline` 函数或拆分 scope；
+2. **`vldus` 破坏循环携带 `__ubuf__` 指针**：不要把自增的 `__ubuf__` 指针跨循环携带喂给 `reg::Load` / `vldus`，改为维护标量 `int32_t inOff` 并每次传新鲜右值 `volUb + inOff`；
+3. **`UnalignRegForStore` 共享单一 AR SPR 且惧怕 PHI 合并**：仅在无分支直通循环内局部声明并于块尾调用 `StoreUnAlignPost`，切勿交错多路未对齐写或跨 `if/else` PHI 节点复用；
+4. **掩码向量指令默认对非活跃通道 ZEROING**：在用 `reg::Gather` + 局部 `outputMask` 做单 VReg 槽内归约时，严禁原地更新源寄存器（`reg::Add(src, src, peer, mask)` 会在首轮把高位活跃源通道清零！），必须累加到独立 `sum` 寄存器；且 64-lane Gather 前必须对尾索引做 UB 范围钳位或补零防止越界读；
+5. **Cube 标量栈数组禁用动态栈选项**：含 Cube 标量栈数组的核切勿开启 `-mllvm -cce-dyn-kernel-stack-size=true`（会触发 AIC `errcode 271`）。
