@@ -4,6 +4,11 @@ All notable changes to `ascend-kernel-opt-skill` will be documented in this file
 
 ## [Unreleased]
 
+- Added **Unattended Deterministic Eval Harness, Per-NPU Exclusive Lock, and Host-Agnostic Multi-Agent Escalation Rules**:
+  - `scripts/with_npu_lock.sh`: zero-dependency `flock` per-NPU lock with `--device auto` idle-card selection and `--status` inspection so parallel agents compile concurrently on CPU while serializing on-device Cold-L2 benchmarks.
+  - `scripts/eval_harness.py`: benchmark-agnostic Accept/Reject referee (`Build -> Atomic NPU-locked Verify + Interleaved ABBA -> Monotonic State`), automatic diff-backup + `git` rollback on `REJECT` (`--rollback-on-reject`), sibling-case regression guardrail, plateau detection (`consecutive_rejects >= 3`), and optional automatic `dead_end` KB publishing.
+  - Updated `SKILL.md` (`122` lines, strictly `< 130`) and `references/07-team-live-kb.md` with strict, task-driven, benchmark-agnostic multi-agent parallel exploration thresholds (`>= 2` orthogonal tracks, `>= 4` slow traces, `>= 3`-reject plateau, tiered offloading).
+
 - Distilled 24 hardware-verified `dav-3510` / CANN 9.2 lessons across Layer-1 core manuals and Layer-2 adapters (2026-12-17 curation):
   - `references/05-pitfalls-and-sync-rules.md` (Pitfalls 13–20): `MIX_AIC_1_2` asymmetric `sub=1` early-return delayed `507035`, `icache_preload(N)` `.text`-end clamp, multi-SKU `ffts_cross_core_sync` 1-wave `sync_core_cap`, L2 `CacheMode` rules (`load_l2_cache_mode(6)` drop, `CACHE_MODE_PERSISTENT` regression, `CACHE_MODE_DISABLE` alignment/size guard), power-of-2 core count & 8 KB stride L2 bank lockstep fix, 5+ upfront `MTE2` NoC livelock / `rtError=507028` / `vexp(bf16)`, `PIPE_V <-> PIPE_S` sync & `__simd_vf__` scalar UB `5×` stall, and CANN 9.2 BiSheng AVE/`__VEC_SCOPE__` compiler traps.
   - `references/04-optimization-patterns.md` (Patterns 9–10): `>128 MiB` global 2-phase zero-aliasing L2 split (`TStoreL2Hint=1/4` + `60 KB × 4` UB + stagger) and multi-SKU (`56/64/72 AIV`) core-cap + `MTE2 || MTE3` overlap lower-bound diagnostic.

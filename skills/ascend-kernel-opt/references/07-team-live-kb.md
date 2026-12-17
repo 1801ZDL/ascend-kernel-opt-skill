@@ -91,6 +91,37 @@ Because remote Git hosts are pull-based, the MCP engine adds a zero-disruption f
 
 ---
 
+## 4.6 Unattended Deterministic Evaluation Harness & Exclusive NPU Lock
+
+Separate the **creative optimization agent** from the **objective referee** so long unattended loops remain strictly monotonic (never regressing the working baseline):
+
+1. **Per-NPU Exclusive Benchmark Lock (`scripts/with_npu_lock.sh`)**:
+   - Parallel workers/subagents think and compile on CPU concurrently, but serialize on-device Cold-L2 timing via OS-level `flock` per physical NPU (`/tmp/ascend-npu-locks/npu_<id>.lock`):
+   ```bash
+   bash skills/ascend-kernel-opt/scripts/with_npu_lock.sh --device auto -- python3 bench_cold.py
+   bash skills/ascend-kernel-opt/scripts/with_npu_lock.sh --status
+   ```
+2. **Benchmark-Agnostic Accept/Reject Referee (`scripts/eval_harness.py`)**:
+   - Runs `Build (CPU parallel) -> Exclusive NPU Lock [Verify + Interleaved (A,B,B,A) Cold Bench] -> Monotonic Accept/Reject`.
+   - Enforces `--min-gain-pct` noise floor and `--max-case-regression-pct` sibling-shape guardrail.
+   - With `--rollback-on-reject`, snapshots the rejected candidate diff into `.eval_harness_rejected/` before cleanly reverting tracked files under `--scope` via `git checkout`.
+   - With `--record-dead-end`, automatically publishes a sanitized `dead_end` card to the Team KB on rejection and tracks `consecutive_rejects` (surfacing a `plateau_hint` at `>= 3` rejections to trigger orthogonal branching):
+   ```bash
+   python3 skills/ascend-kernel-opt/scripts/eval_harness.py \
+     --repo <repo-dir> --scope <op-subdir> \
+     --hypothesis "2-ahead UB prefetch + 64B aligned store" \
+     --build-cmd "bash build.sh" \
+     --verify-cmd "python3 verify_all.py" \
+     --baseline-cmd "python3 bench_cold.py --mode baseline" \
+     --bench-cmd "python3 bench_cold.py --mode candidate" \
+     --direction lower --abba-rounds 1 --min-gain-pct 0.5 \
+     --npu-lock auto --state-file .eval_state.json \
+     --rollback-on-reject
+   ```
+   - Your `--bench-cmd` / `--baseline-cmd` simply prints a JSON line `{"metric": 12.34, "per_case": {"shape_a": 5.1, "shape_b": 7.2}}` (or pass `--metric-regex`).
+
+---
+
 ## 5. Quality & Anti-Pollution Gate (Enforced on Publish)
 
 1. **`type='win'` requires proof**: `accuracy_pass=true` AND either measured `before_us > after_us` or a concrete `metric_note`. If `cold_l2=false` on non-tiny shapes, a `warm-only-warning` tag is attached automatically.

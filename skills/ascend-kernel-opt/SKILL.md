@@ -28,7 +28,7 @@ Load **only** the reference document(s) needed for your current phase and progra
 | Universal algorithmic/tiling patterns (FP16-pair Cube, L2 wave lock, pure-AIV decode, 6-op BF16 tanh, 2D balance) | [04-optimization-patterns.md](./references/04-optimization-patterns.md) & [patterns/](./references/patterns/README.md) |
 | Hardware/geometry/sync/benchmark pitfalls (`16×16×16` padding, `einsum` BMM vs GEMM, `V_MTE2` races, warm-only traps) | [05-pitfalls-and-sync-rules.md](./references/05-pitfalls-and-sync-rules.md) |
 | Real-world benchmarks & iteration post-mortems (10 CANNBench operators + L3 fused iHC V1→V10) | [06-case-studies.md](./references/06-case-studies.md) & [case-studies/](./references/case-studies/README.md) |
-| **Team Live KB & Multi-Agent Sync** (real-time shared wins, dead ends, pitfalls, operator board via MCP/CLI) | [07-team-live-kb.md](./references/07-team-live-kb.md), [kb_mcp_server.py](./scripts/kb_mcp_server.py) & [kb_sync.py](./scripts/kb_sync.py) |
+| **Team Live KB, Harness & Multi-Agent Sync** (real-time shared KB MCP, deterministic ABBA/rollback harness, NPU lock) | [07-team-live-kb.md](./references/07-team-live-kb.md), [eval_harness.py](./scripts/eval_harness.py), [with_npu_lock.sh](./scripts/with_npu_lock.sh) |
 
 ### Layer 2: Frontend, DSL, IR & Compiler Adapters
 | Target Layer | Reference Document / Discovery Tool |
@@ -78,7 +78,7 @@ Run [profile_pipe_utilization.py](./scripts/profile_pipe_utilization.py) (live N
 - **All pipes `< 0.45`** → **Bubbles / load imbalance / sync overhead**: overlap `MTE2 || PIPE_V || MTE3`, remove `SyncAll`, switch to 2D/stream partitioning.
 
 ### Step 4: One-Variable Controlled A/B + Strict Validation
-Change **one hypothesis at a time**, verify 100% accuracy (including edge shapes: `T=0`, strided/non-contiguous, large `K`, tail remainders) + bitwise determinism, and accept **only** if same-card `COLD` median improves without regressing sibling shapes.
+Change **one hypothesis at a time**, verify 100% accuracy (including edge shapes: `T=0`, strided/non-contiguous, large `K`, tail remainders) + bitwise determinism, and accept **only** if same-card `COLD` median improves without regressing sibling shapes. For unattended loops, delegate judgment & automatic rollback to [eval_harness.py](./scripts/eval_harness.py) (with [with_npu_lock.sh](./scripts/with_npu_lock.sh)).
 
 ### Step 5: Know When to Stop (Hardware Ceiling Check)
 Stop polishing the hot loop once the dominant pipe hits realistic physical ceilings:
@@ -101,6 +101,17 @@ If `kb_*` MCP tools are available (or `ASCEND_KB_REPO` is configured for `./scri
   - Disproven hypothesis / regression (`>= 2` iterations) → `kb_publish(type="dead_end", ...)` (saves every teammate tokens).
   - CANN / BiSheng / TileLang / sync hazard + workaround → `kb_publish(type="pitfall"|"compiler_trick", ...)`.
   - Reproduced or refuted a teammate's card → `kb_verify(card_id=..., verdict="reproduced"|"disputed"|"obsolete", ...)`. Never include personal paths or tokens.
+
+---
+
+## Host-Agnostic Multi-Agent Escalation (Strict Thresholds Only)
+
+Default to a **single agent** for routine tuning or single-file fixes. Engage your host's native parallel subagent / workflow / team mechanism **only when at least one strict task threshold holds**:
+1. **`>= 2` orthogonal optimization tracks**: competing architectures/DSL lowerings (e.g., Pure-AIV vs Cube+Vector, or AscendC/CCEC vs TileLang/Triton) or disjoint shape regimes that edit isolated files/copies cleanly.
+2. **`>= 4` distinct slow shapes or profiling traces** needing parallel PMU `PipeUtilization`, IR/ASM, or root-cause triage.
+3. **Optimization plateau**: `>= 3` consecutive rejected/flat iterations (`< 1%` net gain) while the dominant pipe remains `>= 15%` below its Roofline hardware ceiling — branch 2–3 orthogonal hypotheses instead of micro-tuning a local optimum.
+4. **Tiered offloading**: delegate mechanical cold builds, exhaustive edge/determinism sweeps, or large log parsing to a faster/lighter worker while the primary model focuses on root-cause diagnosis and kernel redesign.
+- **Parallel Safety**: Give each code-editing worker an isolated branch/worktree/copy, run on-device Cold-L2 benchmarks through [with_npu_lock.sh](./scripts/with_npu_lock.sh) / [eval_harness.py](./scripts/eval_harness.py) (CPU builds stay parallel; device timing is serialized), and publish dead ends via Team KB MCP immediately.
 
 ---
 
