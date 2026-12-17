@@ -4,6 +4,11 @@ All notable changes to `ascend-kernel-opt-skill` will be documented in this file
 
 ## [Unreleased]
 
+- Upgraded **`kb_publish` Quality, Anti-Condition & Auto-Dedup Guardrails** (`kb_sync.py`, `kb_mcp_server.py`, `SKILL.md`, `references/07-team-live-kb.md`):
+  - Enforced 4 structured quality fields on `win` / `pattern` / `compiler_trick` cards at publish time: `trigger_bounds` (physical/shape thresholds), `anti_conditions` (known regression/inapplicable boundaries), `general_principle` (operator-agnostic law — rejects operator-name leakage and warns on version/case IDs), and `actionable_recipe`; kept `dead_end` / `pitfall` low-friction for unattended harness recording.
+  - Surfaced `Trigger:`, `Avoid / Regresses:`, and `Principle:` inline in `kb_playbook`, `kb_search`, and `distill-report` (upgraded derived SQLite FTS5 cache to `INDEX_SCHEMA_VERSION = "4"`, 100% backward-compatible with legacy cards).
+  - Added automatic active-card similarity/dedup detection on `kb_publish` (blocks near-identical same-operator cards `sim >= 0.78` with `supersedes`/`kb_verify` guidance, surfaces `possible_supersedes` and `related_cross_op_cards`) and `Potential Duplicate / Conflicting Card Pairs` clustering in `distill-report` for Curator consolidation.
+
 - Added **Unattended Deterministic Eval Harness, Per-NPU Exclusive Lock, and Host-Agnostic Multi-Agent Escalation Rules**:
   - `scripts/with_npu_lock.sh`: zero-dependency `flock` per-NPU lock with `--device auto` idle-card selection and `--status` inspection so parallel agents compile concurrently on CPU while serializing on-device Cold-L2 benchmarks.
   - `scripts/eval_harness.py`: benchmark-agnostic Accept/Reject referee (`Build -> Atomic NPU-locked Verify + Interleaved ABBA -> Monotonic State`), automatic diff-backup + `git` rollback on `REJECT` (`--rollback-on-reject`), sibling-case regression guardrail, plateau detection (`consecutive_rejects >= 3`), and optional automatic `dead_end` KB publishing.

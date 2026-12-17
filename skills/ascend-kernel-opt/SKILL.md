@@ -97,7 +97,7 @@ If `kb_*` MCP tools are available (or `ASCEND_KB_REPO` is configured for `./scri
 - **At Step 3 (bottleneck or compiler/accuracy error)**: Call `kb_playbook(frontend=..., bottleneck=...)` or `kb_search(query=<pipe or error>)` (returns `actionable_recipe`, `cross_operator_cards`, and `board_hints` inline — rarely needs multiple `kb_get` calls).
 - **After Step 4 (verified result)**:
   - Iterative tuning on the same operator → overwrite `kb_board(action="update", ...)` (1 file per author; don't emit a card for every minor tweak).
-  - Confirmed milestone `COLD` speedup (`>= 3%` or new DSL unlock, `accuracy_pass=true`) → `kb_publish(type="win", actionable_recipe=..., ...)` (pass `supersedes=["<old_card_id>"]` when replacing an older card so superseded cards auto-hide).
+  - Confirmed milestone `COLD` speedup (`>= 3%` or new DSL unlock, `accuracy_pass=true`) → `kb_publish(type="win", trigger_bounds=..., anti_conditions=..., general_principle=..., actionable_recipe=..., ...)` (all 4 quality fields are hard-gated to prevent blind regression & operator coupling; pass `supersedes=["<old_card_id>"]` when replacing an older card, as near-duplicates are auto-flagged).
   - Disproven hypothesis / regression (`>= 2` iterations) → `kb_publish(type="dead_end", ...)` (saves every teammate tokens).
   - CANN / BiSheng / TileLang / sync hazard + workaround → `kb_publish(type="pitfall"|"compiler_trick", ...)`.
   - Reproduced or refuted a teammate's card → `kb_verify(card_id=..., verdict="reproduced"|"disputed"|"obsolete", ...)`. Never include personal paths or tokens.

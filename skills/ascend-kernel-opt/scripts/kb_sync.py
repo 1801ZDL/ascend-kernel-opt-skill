@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 SCHEMA_VERSION = 1
-INDEX_SCHEMA_VERSION = "3"
+INDEX_SCHEMA_VERSION = "4"
 KB_MARKER_FILE = ".ascend-kb.json"
 INDEX_DB_FILE = ".kb_index.sqlite"
 LOCK_FILE = ".kb_sync.lock"
@@ -43,9 +43,42 @@ DEFAULT_PULL_TTL_SEC = 15
 DEFAULT_RADAR_TTL_SEC = 300
 
 VALID_CARD_TYPES = ("win", "dead_end", "pitfall", "compiler_trick", "pattern")
+OPT_CARD_TYPES = ("win", "pattern", "compiler_trick")
 VALID_VERDICTS = ("reproduced", "disputed", "obsolete", "promoted")
 ALL_VERDICTS = ("reproduced", "disputed", "obsolete", "superseded", "promoted")
 HIDDEN_BY_DEFAULT_STATUSES = ("superseded", "obsolete")
+
+_LAZY_PLACEHOLDER_VALUES = {
+    "none",
+    "n/a",
+    "na",
+    "null",
+    "nil",
+    "tbd",
+    "todo",
+    "unknown",
+    "general",
+    "all",
+    "any",
+    "no",
+    "no regression",
+    "no regressions",
+    "same as above",
+    "无",
+    "暂无",
+    "未知",
+    "通用",
+    "同上",
+    "无反例",
+    "没有",
+}
+_CASE_OR_VER_TOKEN_RE = re.compile(r"\b(?:v\d{2,}|r\d{2,}|case_?\d+|c0?\d{2,})\b", re.IGNORECASE)
+_SIM_TOKEN_STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "when", "only", "use", "using",
+    "avoid", "into", "over", "under", "than", "then", "also", "more", "less", "each",
+    "all", "not", "can", "are", "was", "were", "will", "should", "must", "may", "via",
+    "ascend", "ascendc", "950pr", "dav", "3510", "cann", "kernel", "kernels", "general",
+}
 VALID_FRONTENDS = (
     "tilelang",
     "ascendc",
@@ -910,6 +943,9 @@ def serialize_card_markdown(meta: Dict[str, Any], body: str) -> str:
         "tags",
         "warnings",
         "summary",
+        "trigger_bounds",
+        "anti_conditions",
+        "general_principle",
         "actionable_recipe",
     ]
     lines = ["---"]
@@ -1024,6 +1060,9 @@ def _open_index(kb_repo: Path) -> sqlite3.Connection:
             tags_json TEXT NOT NULL,
             warnings_json TEXT NOT NULL,
             summary TEXT NOT NULL,
+            trigger_bounds TEXT NOT NULL DEFAULT '',
+            anti_conditions TEXT NOT NULL DEFAULT '',
+            general_principle TEXT NOT NULL DEFAULT '',
             actionable_recipe TEXT NOT NULL DEFAULT '',
             body TEXT NOT NULL
         );
@@ -1035,6 +1074,9 @@ def _open_index(kb_repo: Path) -> sqlite3.Connection:
             bottleneck,
             tags,
             summary,
+            trigger_bounds,
+            anti_conditions,
+            general_principle,
             actionable_recipe,
             body,
             search_tokens,
@@ -1157,6 +1199,9 @@ def rebuild_index_incremental(kb_repo: Path, include_core: bool = True) -> Dict[
                     json.dumps(tags, ensure_ascii=False),
                     json.dumps(warnings, ensure_ascii=False),
                     str(meta.get("summary") or ""),
+                    str(meta.get("trigger_bounds") or ""),
+                    str(meta.get("anti_conditions") or ""),
+                    str(meta.get("general_principle") or ""),
                     str(meta.get("actionable_recipe") or ""),
                     body,
                 )
@@ -1166,12 +1211,16 @@ def rebuild_index_incremental(kb_repo: Path, include_core: bool = True) -> Dict[
                         id, rel_path, type, title, operator, frontend, soc, cann, bottleneck,
                         before_us, after_us, speedup, metric_note, cold_l2, accuracy_pass,
                         shape_regime, author, created_at, status, supersedes_json, tags_json,
-                        warnings_json, summary, actionable_recipe, body
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        warnings_json, summary, trigger_bounds, anti_conditions, general_principle,
+                        actionable_recipe, body
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     row_vals,
                 )
                 con.execute("DELETE FROM cards_fts WHERE id = ?", (card_id,))
+                trigger_str = str(meta.get("trigger_bounds") or "")
+                anti_str = str(meta.get("anti_conditions") or "")
+                principle_str = str(meta.get("general_principle") or "")
                 recipe_str = str(meta.get("actionable_recipe") or "")
                 search_tokens = cjk_augment(
                     "\n".join(
@@ -1182,6 +1231,9 @@ def rebuild_index_incremental(kb_repo: Path, include_core: bool = True) -> Dict[
                             str(meta.get("bottleneck") or ""),
                             tags_str,
                             str(meta.get("summary") or ""),
+                            trigger_str,
+                            anti_str,
+                            principle_str,
                             recipe_str,
                             body,
                         ]
@@ -1189,8 +1241,11 @@ def rebuild_index_incremental(kb_repo: Path, include_core: bool = True) -> Dict[
                 )
                 con.execute(
                     """
-                    INSERT INTO cards_fts (id, title, operator, frontend, bottleneck, tags, summary, actionable_recipe, body, search_tokens)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO cards_fts (
+                        id, title, operator, frontend, bottleneck, tags, summary,
+                        trigger_bounds, anti_conditions, general_principle, actionable_recipe,
+                        body, search_tokens
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         card_id,
@@ -1200,6 +1255,9 @@ def rebuild_index_incremental(kb_repo: Path, include_core: bool = True) -> Dict[
                         str(meta.get("bottleneck") or "general"),
                         tags_str,
                         str(meta.get("summary") or ""),
+                        trigger_str,
+                        anti_str,
+                        principle_str,
                         recipe_str,
                         body,
                         search_tokens,
@@ -1490,6 +1548,9 @@ def _row_to_card_summary(con: sqlite3.Connection, row: sqlite3.Row, include_body
         "tags": json.loads(row["tags_json"] or "[]"),
         "warnings": json.loads(row["warnings_json"] or "[]"),
         "summary": row["summary"],
+        "trigger_bounds": row["trigger_bounds"],
+        "anti_conditions": row["anti_conditions"],
+        "general_principle": row["general_principle"],
         "actionable_recipe": row["actionable_recipe"],
         "rel_path": row["rel_path"],
     }
@@ -2024,8 +2085,115 @@ def kb_recent(
         return result
 
 
+def _is_lazy_placeholder(val: str) -> bool:
+    norm = re.sub(r"[\s._:/-]+", " ", val.strip().lower()).strip()
+    return not norm or norm in _LAZY_PLACEHOLDER_VALUES
+
+
+def _card_similarity_tokens(fields: Iterable[Any]) -> set[str]:
+    """Extract normalized ASCII + CJK-bigram tokens for fast zero-dependency dedup."""
+    text = " ".join(str(x or "") for x in fields).lower()
+    tokens: set[str] = set()
+    for tok in re.findall(r"[a-z0-9_]{3,}", text):
+        if tok not in _SIM_TOKEN_STOPWORDS and not tok.isdigit():
+            tokens.add(tok)
+    for run in _CJK_RUN_RE.findall(text):
+        if len(run) == 1:
+            tokens.add(run)
+        else:
+            for i in range(len(run) - 1):
+                tokens.add(run[i : i + 2])
+    return tokens
+
+
+def _find_similar_active_cards(
+    con: sqlite3.Connection,
+    payload: Dict[str, Any],
+    exclude_ids: Optional[Iterable[str]] = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Find same-operator duplicate/supersede candidates and cross-operator related cards."""
+    excluded = set(exclude_ids or [])
+    new_op = str(payload.get("operator") or "").strip().lower()
+    new_bn = str(payload.get("bottleneck") or "").strip().lower()
+    new_fe = str(payload.get("frontend") or "").strip().lower()
+    new_tags = payload.get("tags") or []
+    if isinstance(new_tags, str):
+        new_tags = [t.strip() for t in new_tags.split(",") if t.strip()]
+    new_tokens = _card_similarity_tokens(
+        [
+            payload.get("title"),
+            " ".join(str(t) for t in new_tags),
+            payload.get("general_principle"),
+            payload.get("actionable_recipe"),
+            payload.get("summary"),
+        ]
+    )
+    if len(new_tokens) < 4:
+        return {"near_duplicates": [], "possible_supersedes": [], "related_cross_op": []}
+
+    rows = con.execute("SELECT * FROM cards ORDER BY created_at DESC").fetchall()
+    near_dups: List[Dict[str, Any]] = []
+    same_op_sim: List[Dict[str, Any]] = []
+    cross_op_sim: List[Dict[str, Any]] = []
+
+    for r in rows:
+        cid = r["id"]
+        if cid in excluded:
+            continue
+        agg = _aggregate_verifications(con, cid, r["status"])
+        eff_status = agg["effective_status"].lower()
+        if eff_status in HIDDEN_BY_DEFAULT_STATUSES:
+            continue
+        r_tags = json.loads(r["tags_json"] or "[]")
+        r_tokens = _card_similarity_tokens(
+            [
+                r["title"],
+                " ".join(str(t) for t in r_tags),
+                r["general_principle"],
+                r["actionable_recipe"],
+                r["summary"],
+            ]
+        )
+        if not r_tokens:
+            continue
+        inter = len(new_tokens & r_tokens)
+        if inter < 3:
+            continue
+        union = len(new_tokens | r_tokens)
+        score = round(inter / union, 3) if union else 0.0
+        r_op = str(r["operator"] or "").strip().lower()
+        r_bn = str(r["bottleneck"] or "").strip().lower()
+        r_fe = str(r["frontend"] or "").strip().lower()
+        entry = {
+            "card_id": cid,
+            "operator": r["operator"],
+            "frontend": r["frontend"],
+            "bottleneck": r["bottleneck"],
+            "type": r["type"],
+            "status": eff_status,
+            "title": r["title"],
+            "similarity": score,
+        }
+        if r_op == new_op and new_op not in ("", "general"):
+            if score >= 0.78 and (r_bn == new_bn or r_fe == new_fe):
+                near_dups.append(entry)
+            elif score >= 0.42:
+                same_op_sim.append(entry)
+        elif score >= 0.38 and (r_bn == new_bn or r_fe == new_fe or score >= 0.48):
+            cross_op_sim.append(entry)
+
+    near_dups.sort(key=lambda x: x["similarity"], reverse=True)
+    same_op_sim.sort(key=lambda x: x["similarity"], reverse=True)
+    cross_op_sim.sort(key=lambda x: x["similarity"], reverse=True)
+    return {
+        "near_duplicates": near_dups[:3],
+        "possible_supersedes": same_op_sim[:3],
+        "related_cross_op": cross_op_sim[:3],
+    }
+
+
 def validate_card_payload(payload: Dict[str, Any]) -> Tuple[List[str], List[str]]:
-    """Return (errors, warnings) enforcing evidence & sanitization gates."""
+    """Return (errors, warnings) enforcing evidence, portability & sanitization gates."""
     errors: List[str] = []
     warnings: List[str] = []
 
@@ -2054,6 +2222,44 @@ def validate_card_payload(payload: Dict[str, Any]) -> Tuple[List[str], List[str]
     cold_l2 = payload.get("cold_l2")
     accuracy_pass = payload.get("accuracy_pass")
     shape_regime = str(payload.get("shape_regime") or "").strip().lower()
+    operator = str(payload.get("operator") or "").strip()
+
+    trigger_bounds = str(payload.get("trigger_bounds") or "").strip()
+    anti_conditions = str(payload.get("anti_conditions") or "").strip()
+    general_principle = str(payload.get("general_principle") or "").strip()
+    actionable_recipe = str(payload.get("actionable_recipe") or "").strip()
+
+    if ctype in OPT_CARD_TYPES:
+        if len(trigger_bounds) < 12 or _is_lazy_placeholder(trigger_bounds):
+            errors.append(
+                f"type={ctype!r} requires concrete 'trigger_bounds' (>= 12 chars, non-placeholder) "
+                "specifying physical thresholds / shape / dtype / hardware bounds where this optimization applies "
+                "(e.g. 'working_set >= 160 MiB on 128 MiB L2, streaming reads, D >= 128')."
+            )
+        if len(anti_conditions) < 12 or _is_lazy_placeholder(anti_conditions):
+            errors.append(
+                f"type={ctype!r} requires concrete 'anti_conditions' (>= 12 chars, non-placeholder) "
+                "specifying when this optimization regresses or does NOT apply "
+                "(e.g. 'Regresses +15% when working_set < 160 MiB (L2-resident) or on tiny launch-bound shapes')."
+            )
+        if len(general_principle) < 15 or _is_lazy_placeholder(general_principle):
+            errors.append(
+                f"type={ctype!r} requires portable 'general_principle' (>= 15 chars, non-placeholder) "
+                "distilling the operator-agnostic hardware/compiler law stripped of operator-specific names/macros."
+            )
+        elif operator.lower() not in ("general", "all") and len(operator) >= 4 and operator.lower() in general_principle.lower():
+            errors.append(
+                f"'general_principle' must be operator-agnostic and must not reference operator name {operator!r}. "
+                "Strip operator-specific names/macros and express the portable hardware/compiler rule."
+            )
+        elif _CASE_OR_VER_TOKEN_RE.search(general_principle):
+            warnings.append(
+                "version-or-case-in-general-principle: avoid version/case IDs (e.g. v149, r83, c04) inside general_principle"
+            )
+        if len(actionable_recipe) < 12 or _is_lazy_placeholder(actionable_recipe):
+            errors.append(
+                f"type={ctype!r} requires concise 'actionable_recipe' (>= 12 chars) so teammates can apply the fix directly from kb_search/kb_playbook."
+            )
 
     if ctype == "win":
         if accuracy_pass is not True:
@@ -2105,12 +2311,12 @@ def kb_publish(
             requested_supersedes = [str(s).strip() for s in raw_supersedes if str(s).strip()]
 
         resolved_supersedes: List[str] = []
-        if requested_supersedes:
-            if push:
-                git_pull_if_due(repo, force=True)
-            rebuild_index_incremental(repo, include_core=False)
-            con = _open_index(repo)
-            try:
+        if push:
+            git_pull_if_due(repo, force=bool(requested_supersedes))
+        rebuild_index_incremental(repo, include_core=False)
+        con = _open_index(repo)
+        try:
+            if requested_supersedes:
                 sup_errors: List[str] = []
                 for target_id in requested_supersedes:
                     row = con.execute("SELECT id FROM cards WHERE id = ?", (target_id,)).fetchone()
@@ -2133,8 +2339,23 @@ def kb_publish(
                         resolved_supersedes.append(row["id"])
                 if sup_errors:
                     return {"ok": False, "errors": sup_errors, "warnings": warnings}
-            finally:
-                con.close()
+
+            sim_info = _find_similar_active_cards(con, payload, exclude_ids=resolved_supersedes)
+            if sim_info["near_duplicates"] and not bool(payload.get("allow_duplicate")):
+                top = sim_info["near_duplicates"][0]
+                return {
+                    "ok": False,
+                    "errors": [
+                        f"Near-duplicate active card detected on operator '{top['operator']}' "
+                        f"(similarity={top['similarity']}, id='{top['card_id']}', title={top['title']!r}). "
+                        f"Pass supersedes=['{top['card_id']}'] to replace it, use kb_verify(card_id='{top['card_id']}', "
+                        "verdict='reproduced') to endorse it, or set allow_duplicate=true if genuinely distinct."
+                    ],
+                    "warnings": warnings,
+                    "near_duplicates": sim_info["near_duplicates"],
+                }
+        finally:
+            con.close()
 
         ts_compact = utc_now_compact()
         ts_iso = utc_now_iso()
@@ -2178,6 +2399,9 @@ def kb_publish(
             "tags": tags,
             "warnings": warnings,
             "summary": str(payload["summary"]).strip(),
+            "trigger_bounds": str(payload.get("trigger_bounds") or "").strip() or None,
+            "anti_conditions": str(payload.get("anti_conditions") or "").strip() or None,
+            "general_principle": str(payload.get("general_principle") or "").strip() or None,
             "actionable_recipe": str(payload.get("actionable_recipe") or "").strip() or None,
         }
 
@@ -2216,7 +2440,7 @@ def kb_publish(
         git_res = git_commit_and_push(repo, rel_paths, commit_msg, author=author, push=push)
         rebuild_index_incremental(repo, include_core=False)
 
-        return {
+        pub_res: Dict[str, Any] = {
             "ok": True,
             "card_id": card_id,
             "rel_path": rel,
@@ -2225,6 +2449,15 @@ def kb_publish(
             "warnings": warnings,
             "git": git_res,
         }
+        if sim_info.get("possible_supersedes"):
+            pub_res["possible_supersedes"] = sim_info["possible_supersedes"]
+            pub_res["dedup_hint"] = (
+                "Found similar active card(s) on the same operator. If this new card replaces them, "
+                "mark the older card(s) obsolete via kb_verify(..., verdict='obsolete') or pass supersedes next time."
+            )
+        if sim_info.get("related_cross_op"):
+            pub_res["related_cross_op_cards"] = sim_info["related_cross_op"]
+        return pub_res
 
 
 def kb_verify(
@@ -2512,7 +2745,48 @@ def kb_distill_report(
                 f"{perf} _(by `{c['author']}`, verified={c['reproduced_count']}, id=`{c['id']}`)_"
             )
             lines.append(f"  - {c['summary']}")
+            if c.get("trigger_bounds"):
+                lines.append(f"  - Trigger: {c['trigger_bounds']}")
+            if c.get("anti_conditions"):
+                lines.append(f"  - Anti-conditions: {c['anti_conditions']}")
+            if c.get("general_principle"):
+                lines.append(f"  - General principle: {c['general_principle']}")
         lines.append("")
+
+    # Auto-detect overlapping / potentially conflicting active card pairs for Curator consolidation
+    token_cache: List[Tuple[Dict[str, Any], set[str]]] = []
+    for c in cards:
+        toks = _card_similarity_tokens(
+            [c["title"], " ".join(c.get("tags") or []), c.get("general_principle"), c.get("actionable_recipe"), c["summary"]]
+        )
+        if len(toks) >= 4:
+            token_cache.append((c, toks))
+    overlap_pairs: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = []
+    for i in range(len(token_cache)):
+        c1, t1 = token_cache[i]
+        for j in range(i + 1, len(token_cache)):
+            c2, t2 = token_cache[j]
+            if c1["frontend"] != c2["frontend"] and c1["bottleneck"] != c2["bottleneck"]:
+                continue
+            inter = len(t1 & t2)
+            if inter < 4:
+                continue
+            sim = inter / len(t1 | t2)
+            if sim >= 0.40:
+                overlap_pairs.append((round(sim, 3), c1, c2))
+    overlap_pairs.sort(key=lambda x: x[0], reverse=True)
+    if overlap_pairs:
+        lines.append(f"## Potential Duplicate / Conflicting Card Pairs ({len(overlap_pairs)})")
+        lines.append("_Review for Tier-1 consolidation or marking the older/narrower card `superseded`/`obsolete`:_")
+        lines.append("")
+        for sim, c1, c2 in overlap_pairs[:20]:
+            lines.append(
+                f"- `sim={sim:.2f}` | `{c1['operator']}` (`{c1['id']}`) <-> `{c2['operator']}` (`{c2['id']}`)\n"
+                f"  - A: {c1['title']}\n"
+                f"  - B: {c2['title']}"
+            )
+        lines.append("")
+
     return "\n".join(lines)
 
 
@@ -2610,6 +2884,9 @@ def kb_playbook(
             "operator": c["operator"],
             "title": c["title"],
             "perf": perf,
+            "trigger_bounds": c.get("trigger_bounds") or "",
+            "anti_conditions": c.get("anti_conditions") or "",
+            "general_principle": c.get("general_principle") or "",
             "recipe": c["actionable_recipe"] or c["summary"],
         }
         target_list = (
@@ -2633,17 +2910,29 @@ def kb_playbook(
                 md_lines.append("**Proven Wins & Tricks:**")
                 for e in bucket["wins_and_tricks"]:
                     perf_tag = f" | `{e['perf']}`" if e["perf"] else ""
+                    extra = []
+                    if e["trigger_bounds"]:
+                        extra.append(f"  - Trigger: {e['trigger_bounds']}")
+                    if e["anti_conditions"]:
+                        extra.append(f"  - Avoid / Regresses: {e['anti_conditions']}")
+                    if e["general_principle"]:
+                        extra.append(f"  - Principle: {e['general_principle']}")
+                    extra.append(f"  - Recipe: {e['recipe']}")
                     md_lines.append(
                         f"- [{e['status']}{'(v' + str(e['verified_count']) + ')' if e['verified_count'] else ''}] "
                         f"**{e['title']}** (`{e['operator']}`{perf_tag}, id=`{e['card_id']}`)\n"
-                        f"  - Recipe: {e['recipe']}"
+                        + "\n".join(extra)
                     )
             if bucket["dead_ends_and_pitfalls"]:
                 md_lines.append("**Dead Ends & Pitfalls (Skip These):**")
                 for e in bucket["dead_ends_and_pitfalls"]:
+                    extra = []
+                    if e["trigger_bounds"]:
+                        extra.append(f"  - Scope: {e['trigger_bounds']}")
+                    extra.append(f"  - Takeaway: {e['recipe']}")
                     md_lines.append(
                         f"- [{e['type']}/{e['status']}] **{e['title']}** (`{e['operator']}`, id=`{e['card_id']}`)\n"
-                        f"  - Takeaway: {e['recipe']}"
+                        + "\n".join(extra)
                     )
 
     result: Dict[str, Any] = {
@@ -2899,7 +3188,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("--supersedes", action="append", help="Old card ID(s) replaced by this card (auto-marks old card superseded)")
     p_pub.add_argument("--tags", help="Comma-separated tags")
     p_pub.add_argument("--summary")
+    p_pub.add_argument("--trigger-bounds", help="Physical thresholds / shape / dtype bounds where this optimization applies (required for win/pattern/compiler_trick)")
+    p_pub.add_argument("--anti-conditions", help="Known regimes/shapes where this optimization regresses or does NOT apply (required for win/pattern/compiler_trick)")
+    p_pub.add_argument("--general-principle", help="Operator-agnostic hardware/compiler law stripped of operator-specific symbols (required for win/pattern/compiler_trick)")
     p_pub.add_argument("--recipe", "--actionable-recipe", dest="actionable_recipe", help="Concise 1-4 line reusable fix/code recipe shown directly in search & playbook")
+    p_pub.add_argument("--allow-duplicate", action="store_true", help="Override near-duplicate active card block when publishing a genuinely distinct card")
     p_pub.add_argument("--body", help="Markdown body (or pass --body-file)")
     p_pub.add_argument("--body-file", help="Read markdown body from file")
     p_pub.add_argument("--author")
@@ -3083,7 +3376,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "supersedes": supersedes_list or None,
                     "tags": [t.strip() for t in (args.tags or "").split(",") if t.strip()],
                     "summary": args.summary,
+                    "trigger_bounds": args.trigger_bounds,
+                    "anti_conditions": args.anti_conditions,
+                    "general_principle": args.general_principle,
                     "actionable_recipe": args.actionable_recipe,
+                    "allow_duplicate": bool(args.allow_duplicate),
                     "body": body,
                     "author": args.author,
                 }

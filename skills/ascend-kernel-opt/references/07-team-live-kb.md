@@ -73,7 +73,7 @@ Every agent connected via MCP gets 8 native tools (all also callable directly vi
 | `kb_recent` | `recent --hours 24 [--frontend tilelang]` | See latest team breakthroughs, dead ends, and pitfalls before starting work |
 | `kb_search` | `search "UB溢出" --op LSTM --frontend tilelang` | English + Chinese FTS5 search returning `actionable_recipe` inline, automatic `cross_operator_cards` fallback, live `board_hints`, and Tier-1 `core_refs` |
 | `kb_get` | `get <card_id>` | Read full markdown body, code skeleton, and peer verifications of one card |
-| `kb_publish` | `publish --type win\|dead_end\|pitfall --recipe ...` | Validate (evidence + sanitization gate) & push a new atomic experience card (supports `--supersedes` to replace older cards) |
+| `kb_publish` | `publish --type win\|dead_end\|pitfall --trigger-bounds ... --anti-conditions ... --general-principle ... --recipe ...` | Validate (evidence + 3-field portability/anti-condition gate + auto-dedup + sanitization) & push a new atomic experience card (supports `--supersedes`) |
 | `kb_verify` | `verify --card-id <id> --verdict reproduced ...` | Append peer reproduction/dispute/obsolete record (`candidate -> verified`) |
 | `kb_board` | `board read` / `board update --op ...` | Coordinate per-operator status, best score, bottleneck, and dead ends |
 | `kb_sync_status` | `status` / `sync` | Inspect configured KB repo, git remote, companion repo freshness radar (`kernel_repo` & `skill_repo`), and force immediate sync |
@@ -122,11 +122,19 @@ Separate the **creative optimization agent** from the **objective referee** so l
 
 ---
 
-## 5. Quality & Anti-Pollution Gate (Enforced on Publish)
+## 5. Quality, Anti-Condition & Auto-Dedup Gate (Enforced on Publish)
 
-1. **`type='win'` requires proof**: `accuracy_pass=true` AND either measured `before_us > after_us` or a concrete `metric_note`. If `cold_l2=false` on non-tiny shapes, a `warm-only-warning` tag is attached automatically.
-2. **`type='dead_end'` is high-value**: Whenever `>= 2` iterations prove a promising idea regresses or breaks accuracy, publish a `dead_end` card so teammates' agents never burn tokens repeating it.
-3. **Sanitization gate**: Any personal home directory path or credential/token pattern is rejected automatically before disk write. Always use `$ASCEND_HOME_PATH` or `<workspace>`.
+1. **`type='win' | 'pattern' | 'compiler_trick'` requires 4 structured quality fields (Hard Gate)**:
+   - `trigger_bounds` (`>= 12` chars, non-placeholder): concrete physical thresholds, shape/dtype/memory bounds where this optimization applies (e.g. `working_set >= 160 MiB on 128 MiB L2, streaming reads`).
+   - `anti_conditions` (`>= 12` chars, non-placeholder): known shapes/distributions/regimes where it regresses or does NOT apply — prevents teammates from blindly applying a win card and wasting NPU runs on regressions.
+   - `general_principle` (`>= 15` chars, non-placeholder, **must NOT contain the operator name**): operator-agnostic hardware/compiler law stripped of operator-specific function/macro names for instant cross-operator transfer.
+   - `actionable_recipe` (`>= 12` chars): concise 1–4 line reusable fix surfaced inline in `kb_search` and `kb_playbook` (alongside `Trigger:`, `Avoid / Regresses:`, and `Principle:`).
+2. **`type='win'` requires proof**: `accuracy_pass=true` AND either measured `before_us > after_us` or a concrete `metric_note`. If `cold_l2=false` on non-tiny shapes, a `warm-only-warning` tag is attached automatically.
+3. **Automatic Duplicate & Conflict Detection**:
+   - On `kb_publish`, active cards are scanned via zero-dependency token Jaccard overlap: near-identical same-operator cards (`sim >= 0.78`) are blocked with an actionable prompt to use `supersedes=[<old_id>]` or `kb_verify(..., verdict="reproduced")` (override via `allow_duplicate=true` only if genuinely distinct); moderate same-operator overlaps (`0.42..0.78`) return `possible_supersedes`, and cross-operator overlaps (`>= 0.38`) return `related_cross_op_cards`.
+   - `kb_sync.py distill-report` automatically emits a `Potential Duplicate / Conflicting Card Pairs` section so the daily Curator can consolidate overlapping rules into Tier-1 or mark narrower/older cards `superseded`/`obsolete`.
+4. **`type='dead_end'` is high-value & low-friction**: Whenever `>= 2` iterations prove a promising idea regresses or breaks accuracy (or `eval_harness.py --record-dead-end` triggers on rejection), publish a `dead_end` card immediately so teammates' agents never burn tokens repeating it.
+5. **Sanitization gate**: Any personal home directory path or credential/token pattern is rejected automatically before disk write. Always use `$ASCEND_HOME_PATH` or `<workspace>`.
 
 ---
 

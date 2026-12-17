@@ -43,8 +43,10 @@ SERVER_INSTRUCTIONS = (
     "call kb_board(action='read', operator=...) and kb_recent(hours=2); if 'repo_updates' reports new upstream commits "
     "on your kernel or skill repo, rebase or pull at your next clean checkpoint without overwriting dirty work. "
     "Use kb_board(action='update') to overwrite your single per-operator progress shard during iterative tuning. "
-    "Publish a card with kb_publish only for verified milestone wins, dead ends, or pitfalls — always fill actionable_recipe "
-    "with the concise reusable fix, and pass supersedes=['<old_card_id>'] when replacing an earlier card."
+    "Publish a card with kb_publish only for verified milestone wins, dead ends, or pitfalls — for win/pattern/compiler_trick "
+    "cards you MUST provide concrete trigger_bounds (physical thresholds/shapes), anti_conditions (regimes where it regresses "
+    "or does NOT apply), general_principle (operator-agnostic hardware/compiler law stripped of operator names/macros), and "
+    "actionable_recipe; pass supersedes=['<old_card_id>'] when replacing an earlier card (near-duplicates are auto-flagged)."
 )
 
 TOOLS: List[Dict[str, Any]] = [
@@ -191,12 +193,38 @@ TOOLS: List[Dict[str, Any]] = [
                 },
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Searchable tags."},
                 "summary": {"type": "string", "description": "1-2 sentence high-signal takeaway (>= 10 chars)."},
+                "trigger_bounds": {
+                    "type": "string",
+                    "description": (
+                        "REQUIRED for win/pattern/compiler_trick (>= 12 chars, non-placeholder): concrete physical thresholds, "
+                        "shape/dtype/memory bounds where this optimization applies (e.g. 'working_set >= 160 MiB on 128 MiB L2, streaming reads')."
+                    ),
+                },
+                "anti_conditions": {
+                    "type": "string",
+                    "description": (
+                        "REQUIRED for win/pattern/compiler_trick (>= 12 chars, non-placeholder): known shapes/distributions/regimes "
+                        "where this optimization regresses or does NOT apply (prevents teammates from blindly applying and regressing)."
+                    ),
+                },
+                "general_principle": {
+                    "type": "string",
+                    "description": (
+                        "REQUIRED for win/pattern/compiler_trick (>= 15 chars, non-placeholder, must NOT contain the operator name): "
+                        "portable, operator-agnostic hardware/compiler law stripped of operator-specific function/macro names."
+                    ),
+                },
                 "actionable_recipe": {
                     "type": "string",
                     "description": (
-                        "Concise 1-4 line reusable optimization recipe (trigger condition + exact code/tiling/flag fix + expected effect). "
-                        "Returned directly in kb_search and kb_playbook so teammates can apply the method without opening the full card."
+                        "REQUIRED for win/pattern/compiler_trick (>= 12 chars): concise 1-4 line reusable optimization recipe "
+                        "(trigger condition + exact code/tiling/flag fix + expected effect), returned inline in kb_search and kb_playbook."
                     ),
+                },
+                "allow_duplicate": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Override near-duplicate active card block only if genuinely distinct from the flagged existing card.",
                 },
                 "body": {
                     "type": "string",
