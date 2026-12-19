@@ -4,6 +4,10 @@ All notable changes to `ascend-kernel-opt-skill` will be documented in this file
 
 ## [Unreleased]
 
+- Distilled 9 silicon-verified `dav-3510` / CANN 9.2 hardware, compiler, and benchmarking laws (2026-12-19 curation):
+  - `references/05-pitfalls-and-sync-rules.md` (Pitfalls 21–26): read-only L2 flush vs dirty-write L2 artifact (`CACHE_MODE_DISABLE` / `NOTALLOC_CLEAN` traps), `AscendC::TPipe` + `Simt::VF_CALL` `.ubuf` omission (`errcode 341`) & `TPipe*` externalization, `Reg::Cast<float, half/bf16, RegLayout::ONE>` b16 mask law & `Add` ZEROING mask semantics, 32-VPR constant-hoist spill cliff / 8-MaskReg pool / `__VEC_SCOPE__` dynamic `MaskReg` ternary / `OpCommand::RunOpApi` ordering, `Fixpipe dualDstCtl=1` full-`BM` `507015` trap & `copy_matrix_cc_to_ub` `NoQuant` (`errcode 169`), and all-consumer `MTE2_S` sync law.
+  - `references/frontends/ccec-llvm.md` (§3.3): `--cce-no-dcache-flush` (`DCCI -> DCI`) dual safety & `1–3 µs` short-TU performance redlines.
+
 - Upgraded **`kb_publish` Quality, Anti-Condition & Auto-Dedup Guardrails** (`kb_sync.py`, `kb_mcp_server.py`, `SKILL.md`, `references/07-team-live-kb.md`):
   - Enforced 4 structured quality fields on `win` / `pattern` / `compiler_trick` cards at publish time: `trigger_bounds` (physical/shape thresholds), `anti_conditions` (known regression/inapplicable boundaries), `general_principle` (operator-agnostic law — rejects operator-name leakage and warns on version/case IDs), and `actionable_recipe`; kept `dead_end` / `pitfall` low-friction for unattended harness recording.
   - Surfaced `Trigger:`, `Avoid / Regresses:`, and `Principle:` inline in `kb_playbook`, `kb_search`, and `distill-report` (upgraded derived SQLite FTS5 cache to `INDEX_SCHEMA_VERSION = "4"`, 100% backward-compatible with legacy cards).

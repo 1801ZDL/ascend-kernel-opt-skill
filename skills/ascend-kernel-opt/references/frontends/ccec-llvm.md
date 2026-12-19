@@ -142,6 +142,10 @@ Silicon-verified rules when authoring direct CCEC (`__global__ __aicore__`) kern
 3. **Selective Clone & Long-Branch Flags**:
    - Apply `-mllvm -cce-aicore-function-stack-size=16000 -mllvm -cce-aicore-record-overflow=false --cce-clone-function=performance` **ONLY to lean zero-loop small-shape kernels** (excluding high-register and loop kernels prevents I-Cache bloat and regressions).
    - Apply `--cce-long-scbz=true` selectively to large BiSheng kernels that require long-range branch encoding (avoid applying globally to tiny hot kernels).
+4. **`--cce-no-dcache-flush` (`DCCI -> DCI`) Dual Safety & Performance Redlines**:
+   - Wins on pure-Fixpipe `MIX_AIC` TUs and medium/large pure-DMA `AIV_ONLY` TUs by avoiding unnecessary tail DCache flush overhead;
+   - **Performance redline**: regresses `1–3 µs` ultra-short `AIV_ONLY` TUs because BiSheng emits `DSB #0; DCI` after `copy_ubuf_to_gm_align_v2`;
+   - **Correctness redline**: strictly requires **BOTH zero scalar GM writes AND zero scalar GM reads** in the TU — otherwise stale DCache hits on reused GM addresses cause silent corruption or `CrossCoreWaitFlag` deadlock.
 
 ### 3.4 CCEC / LLVM Pitfalls & Compiler Bugs
 

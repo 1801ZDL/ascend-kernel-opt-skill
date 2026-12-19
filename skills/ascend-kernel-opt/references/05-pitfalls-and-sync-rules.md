@@ -122,3 +122,28 @@
 3. **`UnalignRegForStore` 共享单一 AR SPR 且惧怕 PHI 合并**：仅在无分支直通循环内局部声明并于块尾调用 `StoreUnAlignPost`，切勿交错多路未对齐写或跨 `if/else` PHI 节点复用；
 4. **掩码向量指令默认对非活跃通道 ZEROING**：在用 `reg::Gather` + 局部 `outputMask` 做单 VReg 槽内归约时，严禁原地更新源寄存器（`reg::Add(src, src, peer, mask)` 会在首轮把高位活跃源通道清零！），必须累加到独立 `sum` 寄存器；且 64-lane Gather 前必须对尾索引做 UB 范围钳位或补零防止越界读；
 5. **Cube 标量栈数组禁用动态栈选项**：含 Cube 标量栈数组的核切勿开启 `-mllvm -cce-dyn-kernel-stack-size=true`（会触发 AIC `errcode 271`）。
+
+### 21. 基准测试清 L2 禁写脏行（Dirty-Write 伪造 `CACHE_MODE_DISABLE` 提速假象）
+- 用写操作（如 `fill_()` 或 `add_(1.0)`）冲刷 128 MiB L2 会填满脏缓存行，引入 `2.5–3.0×` 写回干扰并人为惩罚 `CACHE_MODE_NORMAL`，伪造 `CACHE_MODE_DISABLE` 的虚假加速（实际总 I/O `< 96–160 MiB` 时禁用 L2 往往反向退化 `0.77–0.85×`）。
+- **正解**：始终用**只读**大缓冲归约（如 `flush.sum()`，缓冲 `>= 160 MiB`）清 L2；且切勿在冷态下盲开 `NOTALLOC_CLEAN`（禁用 L2 写合并在 `dav-3510` 上仍可导致 `46–61%` 退化）。
+
+### 22. 严禁在同一 `__global__` 核内混用 `AscendC::TPipe` 与 `AscendC::Simt::VF_CALL`（`errcode 341`）
+- BiSheng `dav-3510` 在同一 `__global__` 核中同时看到 `TPipe` 运行时 UB 分配与 `Simt::VF_CALL` 时，会省略 `.ubuf` ELF 段并把 UB 指针无 `X11` 基址常量折叠，首条 `STS.b32` 立即触发硬件 `errcode 341`（VEC UB 访问越界）。
+- **正解**：纯 SIMT/CCEC 路径使用独立静态 UB 布局或拆为独立核；在纯 AscendC 核中，将 `TPipe` 从 Kernel 类成员外提到 `__global__` 入口并以 `TPipe*` 传入，有助于常量传播并缩短 prologue 开销。
+
+### 23. `AscendC::Reg::Cast` b16 掩码律与 `Add` 部分掩码 ZEROING 语义
+- `AscendC::Reg::Cast<float, half/bfloat16_t, RegLayout::ONE>` 读取 **b16 奇数位掩码**；若误传 `CreateMask<float>()` 会静默清零所有奇数通道。须对 `Reg::Cast<float, half/bf16, ZERO/ONE>` 传 `CreateMask<DataT>()`（`pset_b16(ALL)`），对 float `Add` 与 `StoreAlign<DIST_INTLV_B32>` 传 `CreateMask<float>()`。
+- 部分掩码 `Add(sum, sum, x, partial_mask)` 在 `dav-3510` 上具备 **ZEROING** 语义（未选通道归零）：须改用 `Select` + 全掩码，或在加载后将无效尾部预填 `0` / `-inf`。
+
+### 24. `dav-3510` 32-VPR 溢出悬崖、8-MaskReg 池、VF RAW 冒险与 `OpCommand` 队列序
+- **32-VPR 溢出悬崖**：切勿将廉价 1 周期的 `Duplicate`/`Arange` 常量提到行循环外（跨循环钉住 12–18 个 VPR 触发静默 UB 溢出，变慢 `1.7–2.9×`）；用嵌套 `{ ... }` 局部作用域将每阶段峰值活跃 VPR 压在 `<= 14–24`。
+- **8-MaskReg 硬池限制**：禁止 `MaskReg` 数组别名，禁止在 `__VEC_SCOPE__` 嵌套循环中使用动态三元表达式 `(k==0)?dm0:dm2`（触发 `5×` 溢出或谓词损坏），避免向 `Muls()` 传右值 `MaskReg`。
+- **VF 内 RAW 与主机入队**：避免 VF 内部 `UB Store -> DIST_BRC_B32` 同周期 RAW 冒险；从 PyTorch/`torch_npu` 启动自定义 AscendC 核必须包裹在 `at_npu::native::OpCommand::RunOpApi` 中，防止跨异步 TaskQueue 竞态。
+
+### 25. `Fixpipe` `dualDstCtl=1` 满块高约束（`507015`）与 `copy_matrix_cc_to_ub` 量化模式限制（`errcode 169`）
+- `Fixpipe` 启用 `dualDstCtl=1` 时，`fp.mSize` 必须传完整 tile 高度 `BM`（绝不可截断为 `validRows`），否则非对齐边界触发 `rtError 507015`。
+- `copy_matrix_cc_to_ub`（直传 `L0C -> UB`）不支持 `QuantMode_t::QF322F32_PRE`（触发 `errcode 169 / subErrType 0x4`，仅 `L0C -> GM` 支持）；`L0C -> UB` FP32 路径必须改用 `QuantMode_t::NoQuant`。
+
+### 26. 全消费者同步律：`MTE2_V` 不阻塞 `PIPE_S` 标量读 UB
+- 异步 DMA 填充 UB 后，`wait_flag(PIPE_MTE2, PIPE_V)` 仅保证 `PIPE_V` 顺序，**绝不阻塞任何标量分支（`PIPE_S`）读同一块 UB**，会引发偶发数据竞态与逐位不一致。
+- **正解**：凡有标量路径读取异步填充的 UB 缓冲，必须显式配对 `set_flag(PIPE_MTE2, PIPE_S)` + `wait_flag(PIPE_MTE2, PIPE_S)`。
