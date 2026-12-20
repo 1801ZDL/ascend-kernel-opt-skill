@@ -4,6 +4,10 @@ All notable changes to `ascend-kernel-opt-skill` will be documented in this file
 
 ## [Unreleased]
 
+- Distilled 4 silicon-verified `dav-3510` / `dav-c310` pure-CCE & DMA laws (2026-12-20 curation):
+  - `references/05-pitfalls-and-sync-rules.md` (Pitfalls 27–28): `LOOP_SIZE_OUTTOUB`/`UBTOOUT` SPR cross-kernel persistence NPU hang (reset to `0x200001ULL` after `pipe_barrier(PIPE_ALL)`), `scatter_ubuf_to_gm` `errcode 259` fault, and `copy_gm_to_ubuf_align_v2` `rmode=4` `4.6×–7.6×` L2 bypass slowdown.
+  - `references/frontends/ccec-llvm.md` (§3.4): `__attribute__((noinline))` AI Core hang on `__simd_vf__` callers, Cold-L2 I-Cache thrashing past `~4.5K` insns / `vselr` avoidance, `VLOOPV2` variable-indexed `vector_*` array silent DCE, and CANN 9.2 `<acl/acl_rt.h>` vs `torch_npu` `NPUStream.h` header collision.
+
 - Distilled 9 silicon-verified `dav-3510` / CANN 9.2 hardware, compiler, and benchmarking laws (2026-12-19 curation):
   - `references/05-pitfalls-and-sync-rules.md` (Pitfalls 21–26): read-only L2 flush vs dirty-write L2 artifact (`CACHE_MODE_DISABLE` / `NOTALLOC_CLEAN` traps), `AscendC::TPipe` + `Simt::VF_CALL` `.ubuf` omission (`errcode 341`) & `TPipe*` externalization, `Reg::Cast<float, half/bf16, RegLayout::ONE>` b16 mask law & `Add` ZEROING mask semantics, 32-VPR constant-hoist spill cliff / 8-MaskReg pool / `__VEC_SCOPE__` dynamic `MaskReg` ternary / `OpCommand::RunOpApi` ordering, `Fixpipe dualDstCtl=1` full-`BM` `507015` trap & `copy_matrix_cc_to_ub` `NoQuant` (`errcode 169`), and all-consumer `MTE2_S` sync law.
   - `references/frontends/ccec-llvm.md` (§3.3): `--cce-no-dcache-flush` (`DCCI -> DCI`) dual safety & `1–3 µs` short-TU performance redlines.

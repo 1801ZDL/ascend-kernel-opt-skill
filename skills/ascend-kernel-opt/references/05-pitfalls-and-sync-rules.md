@@ -147,3 +147,11 @@
 ### 26. 全消费者同步律：`MTE2_V` 不阻塞 `PIPE_S` 标量读 UB
 - 异步 DMA 填充 UB 后，`wait_flag(PIPE_MTE2, PIPE_V)` 仅保证 `PIPE_V` 顺序，**绝不阻塞任何标量分支（`PIPE_S`）读同一块 UB**，会引发偶发数据竞态与逐位不一致。
 - **正解**：凡有标量路径读取异步填充的 UB 缓冲，必须显式配对 `set_flag(PIPE_MTE2, PIPE_S)` + `wait_flag(PIPE_MTE2, PIPE_S)`。
+
+### 27. 3D/4D-DMA `LOOP_SIZE` SPR 跨核残留导致 100% NPU 挂死
+- `dav-c310` / `dav-3510` 的硬件特殊寄存器 `LOOP_SIZE_OUTTOUB` 与 `LOOP_SIZE_UBTOOUT` 在同流连续核之间**不会自动清零**，下游 2D DMA 核若直接继承非 2D 值会立即触发 100% NPU 挂死或静默越界读。
+- **正解**：凡调用 `set_loop_size_outtoub/ubtoout` 设置非 2D 参数的核，**每条返回路径前**必须复位：`pipe_barrier(PIPE_ALL); set_loop_size_outtoub(0x200001ULL); set_loop_size_ubtoout(0x200001ULL);`，且 2D DMA 核入口应防御性初始化为 `0x200001ULL`。
+
+### 28. `scatter_ubuf_to_gm` 硬件异常（`errcode 259`）与 `copy_gm_to_ubuf_align_v2` `rmode=4` L2 旁路暴跌
+- `scatter_ubuf_to_gm` 在 `dav-3510` 上触发 `SU_ERROR_T0_0`（`errcode 259 / rtError=507035`），勿用于写回路径。
+- `copy_gm_to_ubuf_align_v2` 第 9 参数误传 `rmode=4` 会旁路 L2 缓存，导致 `aiv_mte2_time` 暴涨 **`4.6×–7.6×`**；常规读路径始终传 `rmode=0`。
