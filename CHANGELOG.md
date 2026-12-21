@@ -4,6 +4,10 @@ All notable changes to `ascend-kernel-opt-skill` will be documented in this file
 
 ## [Unreleased]
 
+- Distilled 6 silicon-verified `dav-3510` Clean-L2 cache-tier, `MIX(1,2)` offload, and BiSheng CCE laws (2026-12-21 curation):
+  - `references/05-pitfalls-and-sync-rules.md` (Pitfalls #28 refined + #29 added): exact `RMode` (`rmode=0` shared-read vs `rmode=4` read-once stream) and Clean-L2 3-tier `WMode` (`WMode=4` strictly `<= 128 KiB`, regresses up to `2.09×` above `128 KiB`), `MIX(1,2)` `+0.865 µs` launch tax & offload break-even, `FASTMEM`/`jumpcmp-opt`/scalar-GM-preread cold traps, and `-enable-misched=false` multi-loop `__simd_vf__` miscompilation.
+  - `references/frontends/ccec-llvm.md` (§3.3): `vneg` vs `vmuls(-1.0)`, `vrec` exclusion, and hot `.o` isolation boundary (`aligned(1024)` Page-0 split vs `< 3 KB` co-location).
+
 - Distilled 4 silicon-verified `dav-3510` / `dav-c310` pure-CCE & DMA laws (2026-12-20 curation):
   - `references/05-pitfalls-and-sync-rules.md` (Pitfalls 27–28): `LOOP_SIZE_OUTTOUB`/`UBTOOUT` SPR cross-kernel persistence NPU hang (reset to `0x200001ULL` after `pipe_barrier(PIPE_ALL)`), `scatter_ubuf_to_gm` `errcode 259` fault, and `copy_gm_to_ubuf_align_v2` `rmode=4` `4.6×–7.6×` L2 bypass slowdown.
   - `references/frontends/ccec-llvm.md` (§3.4): `__attribute__((noinline))` AI Core hang on `__simd_vf__` callers, Cold-L2 I-Cache thrashing past `~4.5K` insns / `vselr` avoidance, `VLOOPV2` variable-indexed `vector_*` array silent DCE, and CANN 9.2 `<acl/acl_rt.h>` vs `torch_npu` `NPUStream.h` header collision.

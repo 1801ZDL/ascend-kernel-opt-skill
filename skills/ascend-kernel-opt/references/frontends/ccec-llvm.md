@@ -146,6 +146,9 @@ Silicon-verified rules when authoring direct CCEC (`__global__ __aicore__`) kern
    - Wins on pure-Fixpipe `MIX_AIC` TUs and medium/large pure-DMA `AIV_ONLY` TUs by avoiding unnecessary tail DCache flush overhead;
    - **Performance redline**: regresses `1–3 µs` ultra-short `AIV_ONLY` TUs because BiSheng emits `DSB #0; DCI` after `copy_ubuf_to_gm_align_v2`;
    - **Correctness redline**: strictly requires **BOTH zero scalar GM writes AND zero scalar GM reads** in the TU — otherwise stale DCache hits on reused GM addresses cause silent corruption or `CrossCoreWaitFlag` deadlock.
+5. **Sign-Flip `vneg`, Hot-Module Isolation Boundary & Page-0 Budget**:
+   - Prefer `vneg` over `vmuls(-1.0)` on sign-flip vector chains; `vrec` is excluded by `dav-3510` intrinsic headers.
+   - Isolate hot medium kernels out of multi-MB `.o` objects into minimal `aligned(1024)` / Page-0 (`< 4–7 KB`) `-fno-jump-tables` TUs to prevent ELF-offset I-Cache drift on sibling kernels, **but keep `< 3 KB` ultra-short kernels co-located** (splitting `< 3 KB` kernels adds `~0.5 µs` stub overhead).
 
 ### 3.4 CCEC / LLVM Pitfalls & Compiler Bugs
 

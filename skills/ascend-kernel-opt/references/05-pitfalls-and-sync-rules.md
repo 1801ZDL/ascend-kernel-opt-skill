@@ -152,6 +152,12 @@
 - `dav-c310` / `dav-3510` 的硬件特殊寄存器 `LOOP_SIZE_OUTTOUB` 与 `LOOP_SIZE_UBTOOUT` 在同流连续核之间**不会自动清零**，下游 2D DMA 核若直接继承非 2D 值会立即触发 100% NPU 挂死或静默越界读。
 - **正解**：凡调用 `set_loop_size_outtoub/ubtoout` 设置非 2D 参数的核，**每条返回路径前**必须复位：`pipe_barrier(PIPE_ALL); set_loop_size_outtoub(0x200001ULL); set_loop_size_ubtoout(0x200001ULL);`，且 2D DMA 核入口应防御性初始化为 `0x200001ULL`。
 
-### 28. `scatter_ubuf_to_gm` 硬件异常（`errcode 259`）与 `copy_gm_to_ubuf_align_v2` `rmode=4` L2 旁路暴跌
+### 28. `scatter_ubuf_to_gm` 硬件异常（`errcode 259`）与 Clean-L2 `RMode` / `WMode` 精确分级律
 - `scatter_ubuf_to_gm` 在 `dav-3510` 上触发 `SU_ERROR_T0_0`（`errcode 259 / rtError=507035`），勿用于写回路径。
-- `copy_gm_to_ubuf_align_v2` 第 9 参数误传 `rmode=4` 会旁路 L2 缓存，导致 `aiv_mte2_time` 暴涨 **`4.6×–7.6×`**；常规读路径始终传 `rmode=0`。
+- **读缓存模式（`copy_gm_to_ubuf_align_v2` 第 9 参数 `rmode`）**：多核共享读输入**必须用 `rmode=0`**（误传 `rmode=4` 旁路 L2 致 `aiv_mte2_time` 暴涨 **`4.6×–7.6×`**）；但单次消费、永不复用的流式读输入须保留 `rmode=4`（强改 `rmode=0` 反而退化 `0.80–0.89×`）。
+- **写缓存模式（Clean-L2 三级 `WMode` 律）**：仅在工作集 `<= 128 KiB` 时使用写回 `WMode=4`（超过 `128 KiB` 开 `WMode=4` 在干净 L2 下可退化达 **`2.09×`**）；`384 KiB .. 3.5 MiB` 用写分配；`>= 4 MiB` 用首驱逐/直写以防 L2 抖动。
+
+### 29. `MIX(1,2)` 启动税、`FASTMEM`/`jumpcmp-opt` 冷态陷阱与 `-enable-misched=false` 误编译
+- **`MIX(1,2)` 卸载盈亏线**：`MIX(1,2)` 较纯 AIV 存在 **`+0.865 µs`** 启动税（`2.352` vs `1.487 µs`）；当 Cube 卸载节省的 AIV 耗时 `< 0.5 µs` 时纯 AIV 严格更快，切勿用 `__mix__(1,2)` 做轻量拷贝（慢 `227–4800 ns`）。
+- **超短冷态微架构陷阱**：避免在 `< 5 µs` 热核上误开 `FASTMEM`（`+30..104 ns`）、`jumpcmp-opt`（`+642 ns`）或做标量 GM 预读（`+36..340 ns`）。
+- **BiSheng 控制流误编译**：在 `__simd_vf__` 含多循环运行期分支的核上切勿加 `-enable-misched=false`（可导致控制流误编译）。
