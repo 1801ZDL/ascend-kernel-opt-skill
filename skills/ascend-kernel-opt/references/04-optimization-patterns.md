@@ -150,3 +150,27 @@ $$\text{limit} \cdot \tanh\!\left(\frac{x}{\text{limit}}\right) = \text{limit} +
 2. **定量计算 `MTE2 || MTE3` 重叠下界**：在 `msprof op` 对齐同一核函数符号与 block 后，逐核计算：
    $$\text{Overlap}_{\text{lb}} = \frac{\max\!\left(0,\; T_{\text{MTE2}} + T_{\text{MTE3}} - T_{\text{AIV}}\right)}{\min\!\left(T_{\text{MTE2}},\; T_{\text{MTE3}}\right)}$$
    （分母为零时单独标记，跨核取中位数）。当短流水中位重叠下界已达 `> 95%` 时，继续堆缓冲槽位收益极低，应立刻把优化重心转向**缩小读取跨度、合并连续 DMA 突发长度与消除无效搬运字节**。
+
+---
+
+## 范式 11：短时/不规则纯 AIV（VV）核蓝图（单页 Pure-CCE + 多 Flag FFTS 接力 + Early Handoff）
+
+### 适用场景
+- `dav-3510` 冷 L2 环境下运行时间处于 `1–60 µs` 的不规则、排序、筛选或同步密集型纯 AIV（VV）算子，当框架封装（`TPipe/SyncAll` `> 2 µs`）或 `.text > 32 KiB` L1I 缺失主导时延时采用（不适用于 `> 300 µs` 的稠密 Cube/AIC 算子）。
+
+### 核心要点
+1. **单页 Pure-CCE 剥壳 + 非单调裁核**：将高频热核拆成 `4–20 KiB` 紧致纯 CCE 核函数与静态 UB 偏移布局，消除框架启动与冷 L2 指令缺失；多核阶段按有效并发上限非单调裁核（如在 `64c/72c` SKU 上封顶 `<= 56c`），避免多余核拉长跨核同步与 L2 广播。
+2. **多 Flag 硬件 FFTS 非阻塞接力 + Early Handoff**：以多组硬件 FFTS 跨核同步 Flag（`~0.15 µs`）替代全局软件 `SyncAll`（`1.5–2.5 µs`）；主核完成前段状态发布后立即向工作核 Early Handoff，让从核并行过滤后段数据，打破串行临界路径。
+3. **无标量回读的向量压缩与投机闭合**：在向量域内完成双缓冲 DMA/VF 重叠与硬件压缩（`vsqz/vstur`），配合低深度投机向量闭合消除 `V -> S` 回读停顿；切忌在输入缺乏主序空间局部性时强行通过 `MIX(1,2)` 卸载粗筛到 Cube（节省不足以抵消 `+0.865 µs` 启动税与 `>= 3 µs` AIC-AIV L2 往返）。
+
+---
+
+## 范式 12：随机 Gather 的 `MTE2 + SIMT` 双引擎混发与 `3×INT8` 高精度矩阵仿真
+
+### 适用场景
+- **随机非连续 GM Gather**：`msprof` 显示 `aiv_vec_ratio ~99%`（SIMT LSU 饱和）而 `PIPE_MTE2 < 1%` 严重闲置的场景。
+- **FP32 精度敏感的大矩阵乘**：单次 FP16 误差证书不通过、但又希望逼近 `2× FP16` Cube 峰值的宽内维矩阵乘。
+
+### 核心要点
+1. **`MTE2 + SIMT` 双引擎按比例分片**：当行宽满足 32B 对齐（如 `128B / 256B` 行）时，将同一 tile 拆为 `MTE2 DataCopy` 搬运行（约 `7/16` 至 `9/16`）与 `SIMT Float4` gather 行并行发射，同时将顺序索引与标志位分别卸载到双缓冲 `MTE2` 与 `MTE3`，使 `PIPE_V` 与 `PIPE_MTE2` 同时饱和至 `> 92%`（典型加速 `1.5×`）。
+2. **`3×INT8 MMAD` 15–16 bit FP32 仿真**：将操作数拆为高低 8-bit 两段，在双 L0C int32 累加器上执行 `c_hh = W_hi * X_hi` 与 `c_cross = W_hi * X_lo + W_lo * X_hi` 三次 INT8 `MMAD`，配合外提的 tile 共享缩放因子及严格的 `|raw| <= 127.49 * s` / 离群值（`amax <= 8 * rms`）回退守卫，在保证高精度与安全回退的前提下获得近 `1.5×` 吞吐增益。

@@ -4,6 +4,10 @@ All notable changes to `ascend-kernel-opt-skill` will be documented in this file
 
 ## [Unreleased]
 
+- Distilled 4 silicon-verified `dav-3510` Pure-AIV, Dual-Engine, `3×INT8` MMAD, and L1I/VF microarchitecture laws (2026-12-22 curation):
+  - `references/04-optimization-patterns.md` (Patterns 11–12): short/irregular Pure-AIV (VV) blueprint (single-page `4–20 KiB` Pure-CCE + non-monotonic core cap `<= 56c` + multi-flag hardware FFTS relay + Early Handoff + speculative vector closure), `MTE2 + SIMT` dual-engine tile splitting for random uncoalesced GM gather (`> 92%` dual-pipe saturation), and `3×INT8 MMAD` 15–16 bit FP32 matrix emulation with hoisted tile-shared scales & outlier guards.
+  - `references/05-pitfalls-and-sync-rules.md` (Pitfall #30): `icache_preload > 5` (`> 20 KiB`) thrashing `32 KiB` L1I on `> 32 KiB` `.text` kernels, per-row scalar UB reads inside `__simd_vf__` causing `~2×` vector pipeline stall, and 2D sub-32B `DataCopyPad` MTE2 contention on ultra-narrow (`< 8`-elem) contiguous tensors (use 1D burst + `reg::Gather` UB unpack).
+
 - Distilled 6 silicon-verified `dav-3510` Clean-L2 cache-tier, `MIX(1,2)` offload, and BiSheng CCE laws (2026-12-21 curation):
   - `references/05-pitfalls-and-sync-rules.md` (Pitfalls #28 refined + #29 added): exact `RMode` (`rmode=0` shared-read vs `rmode=4` read-once stream) and Clean-L2 3-tier `WMode` (`WMode=4` strictly `<= 128 KiB`, regresses up to `2.09×` above `128 KiB`), `MIX(1,2)` `+0.865 µs` launch tax & offload break-even, `FASTMEM`/`jumpcmp-opt`/scalar-GM-preread cold traps, and `-enable-misched=false` multi-loop `__simd_vf__` miscompilation.
   - `references/frontends/ccec-llvm.md` (§3.3): `vneg` vs `vmuls(-1.0)`, `vrec` exclusion, and hot `.o` isolation boundary (`aligned(1024)` Page-0 split vs `< 3 KB` co-location).
