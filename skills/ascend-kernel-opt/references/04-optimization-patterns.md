@@ -174,3 +174,14 @@ $$\text{limit} \cdot \tanh\!\left(\frac{x}{\text{limit}}\right) = \text{limit} +
 ### 核心要点
 1. **`MTE2 + SIMT` 双引擎按比例分片**：当行宽满足 32B 对齐（如 `128B / 256B` 行）时，将同一 tile 拆为 `MTE2 DataCopy` 搬运行（约 `7/16` 至 `9/16`）与 `SIMT Float4` gather 行并行发射，同时将顺序索引与标志位分别卸载到双缓冲 `MTE2` 与 `MTE3`，使 `PIPE_V` 与 `PIPE_MTE2` 同时饱和至 `> 92%`（典型加速 `1.5×`）。
 2. **`3×INT8 MMAD` 15–16 bit FP32 仿真**：将操作数拆为高低 8-bit 两段，在双 L0C int32 累加器上执行 `c_hh = W_hi * X_hi` 与 `c_cross = W_hi * X_lo + W_lo * X_hi` 三次 INT8 `MMAD`，配合外提的 tile 共享缩放因子及严格的 `|raw| <= 127.49 * s` / 离群值（`amax <= 8 * rms`）回退守卫，在保证高精度与安全回退的前提下获得近 `1.5×` 吞吐增益。
+
+---
+
+## 模式 13：1024 线程 L1-Cacheable SIMT（`MLP=4`）与片内 `vgather2` 单突发 NZ 打包
+
+- **高随机性小粒度（`32–64 B`）多角点 Gather — 优先 L1-Cacheable SIMT `2 elem/thread`**：
+  - 将原先 L1 `NON_CACHEABLE` 的 512 线程路径升级为 **1024 线程 L1-Cacheable `2 elem/thread` SIMT**，并在连续 4 路标量/向量加载间插入编译器内存屏障以强制生成背靠背 `LDG`（`MLP=4`、零寄存器溢出）。
+  - **边界**：对 8 角点随机 `32–64 B` 采样，SIMT 单点延迟显著优于 MTE2 拆分（约 `7×` 差距）；同时避免 `128-bit` 宽载入（指令数膨胀且使非合并缓存行事务翻倍）。
+- **片内 `vgather2` 单突发 NZ 打包 + 4-CO1 双矩阵 Ping-Pong**：
+  - 避免大量碎裂的 32B Fractal-NZ 写回，改为先在 UB 内用 `vgather2` 完成 NZ 重排再单次连续突发写回；在多阶段 Cube+Vector 流水线中交错使用 4 槽 `CO1` 双矩阵 Ping-Pong 与零额外分配的 GM NZ 重载，可有效隐藏 AIC/AIV 同步延迟。
+- **独立精简 `.so` 隔离快路径**：将特化短核/快路径编入独立共享库，保持主模块已有 ELF 镜像 100% 逐字节零漂移，避免向大模板 TU 追加实例导致冷 L1 I-Cache 抖动或 `rtDevBinaryRegister` 布局偏移。

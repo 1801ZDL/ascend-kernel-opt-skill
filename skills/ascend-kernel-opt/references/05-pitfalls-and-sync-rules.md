@@ -166,3 +166,23 @@
 - **`icache_preload` 上限为 `5`（`20 KiB`）**：`dav-3510` 单核 L1I 容量为 `32 KiB`。对 `.text > 32 KiB` 的核若将 `icache_preload` 设到 `> 5`（如 `40–44 KiB`），后半段预取会直接逐出刚载入的热入口指令行，导致 I-cache miss 率显著飙升（如 `22.8% -> 33.8%`）与数微秒回退。
 - **严禁在 `__simd_vf__` 内循环中做逐行标量 UB 读**：在 `dav-3510` 的 `__simd_vf__` 内循环读取标量 UB 数组元素（如 `arr[r]`）会引发约 `2×` 向量流水线停顿；务必将缩放因子/标量参数外提为 tile 共享寄存器参数。
 - **超窄连续张量禁直接用 2D sub-32B `DataCopyPad`**：当多核（`16+` 核）并发读取行宽 `< 8` 元素的连续张量时，2D sub-32B `DataCopyPad` 会触发严重 MTE2 行争用；应改为单次 1D 连续 DMA 突发读入 UB，再用 `reg::Gather` 在片内解包至 32B 对齐步长。
+
+---
+
+### 坑 31：`__mix__(1,2)` 索引/等待管线静默错与流式 L2（`0x144` / 两段写回）边界
+
+- **`__mix__(1,2)` `GRID_VEC` 索引与等待管线**：在 `__mix__(1,2)` 的 AIV 侧，`GetBlockIdx()` 已直接覆盖 `0..2*grid-1`（绝不可再乘 `2` 加子核号）；AIV 等待 AIC 信号必须使用 `CrossCoreWaitFlag<..., PIPE_V>`，使用 `PIPE_MTE2` 在 AIV 侧是静默 NO-OP。
+- **大流式读写 L2 组合模式（`0x144` 与两段写回）及反例禁区**：
+  - 对 `>= 16–32 MiB`、单次突发 `>= 256 B` 的连续流式读写，采用组合 L2 模式 `0x144`（`RMode=4` 读旁路 + `WMode=1` Evict-First 写）可提速 `18%–90%`；超大规模输出（`> 256 MiB` 且末维 `>= 128`）可用两段写回（前 `124 MiB` `WMode=1u` + 溢出段 `WMode=4u`）。
+  - **严格禁区**：`4–100 MiB` 常规写回禁用 `WMode=1u`（回退 `0.60×–0.71×`）；`<= 128 KiB` 2D 跨步或多核小输出禁用 `WMode=4` / Fixpipe `cacheMode=4`（触发 RFO 回退 `0.81×–0.92×`）；共享或跨步读禁用 `RMode=4`（破坏 `128B/512B` 缓存行共享与硬件预取，回退 `14%–41%`）。
+- **单缓存行 `dcci` 配合 `--cce-no-dcache-flush`**：关闭全局 DCache flush 时，可将标量缩放因子读取隐藏在冷 L2 矩阵 DMA 发射之后，并对可能被原地修改的标量显式执行单缓存行 `dcci`，既消除全局刷盘开销又确保数据一致性。
+
+---
+
+### 坑 32：BiSheng `__simd_vf__` 多循环错编、SIMT 8 KiB UB 偏移与编译旗标反例
+
+- **`__simd_vf__` 多循环 `if/else` 触发 fall-through 错编（`errcode 341`）**：单个 `__simd_vf__` 内放置多循环条件分支可能触发编译器 fall-through 错编，应拆分为独立的 `__simd_vf__` 函数；SIMT 写回 UB 的 `STS.b16` 偏移不得超过 `8 KiB`。
+- **编译旗标严格分域（勿全局套用）**：
+  - 全局加 `-mllvm -cce-dyn-kernel-stack-size=false`（或盲目叠加 `--cce-no-dcache-flush`）会使短/中核回退 `10%–22%`。
+  - 在含大量小核或多模板的混合 TU 上加 `-falign-functions=1024` 或 `-fno-jump-tables` 会引发冷 I-Cache 抖动回退 `6%–16%`（仅适用于精简纯 AIV 向量 TU；精简 AIV TU 移除 `-fno-jump-tables` 反而可提速 `8%–11%`）。
+  - 同一模块内嵌 ELF 数量明显膨胀会改变 `rtDevBinaryRegister` 布局，给 `2–6 µs` 极短核带来 `15%–28%` 抖动，应通过独立 `.so` 隔离新快路径。
