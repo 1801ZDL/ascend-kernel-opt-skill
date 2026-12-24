@@ -186,3 +186,19 @@
   - 全局加 `-mllvm -cce-dyn-kernel-stack-size=false`（或盲目叠加 `--cce-no-dcache-flush`）会使短/中核回退 `10%–22%`。
   - 在含大量小核或多模板的混合 TU 上加 `-falign-functions=1024` 或 `-fno-jump-tables` 会引发冷 I-Cache 抖动回退 `6%–16%`（仅适用于精简纯 AIV 向量 TU；精简 AIV TU 移除 `-fno-jump-tables` 反而可提速 `8%–11%`）。
   - 同一模块内嵌 ELF 数量明显膨胀会改变 `rtDevBinaryRegister` 布局，给 `2–6 µs` 极短核带来 `15%–28%` 抖动，应通过独立 `.so` 隔离新快路径。
+
+---
+
+### 坑 33：致命 L2/DCache 静默坏数红线（`rmode=6u`、`--cce-no-dcache-flush` 冷路径、`WMode=1` 非对齐写）
+
+- **严禁对调用方输入张量使用 `copy_gm_to_ubuf_align_v2(..., rmode=6u)`（致命静默坏数）**：`rmode=6u` 执行破坏性 L2 失效读（直接丢弃脏缓存行而不回写 HBM）。在干净 H2D 测试中看似全过，但一旦上游 NPU 算子或设备内拷贝使输入张量仍脏驻留在 L2 中，读取即静默损坏调用方数据；**所有外部输入张量必须改用 `rmode=4u`（`NOTALLOC_KEEP`）或 `0u`**。
+- **`--cce-no-dcache-flush` 在标量 GM 冷分支上静默丢脏行**：该旗标仅可单独用于**纯 DMA 向量 TU**；用于 SIMT TU 会触发 `507035`，用于含稀有标量 `__gm__` 写回（如极端 tie/回退修复路径）的 AIV TU 会通过常规随机测试、却在冷分支上静默输出全零或旧值（核退出时不刷脏标量 D-Cache 行）。必须将纯 DMA TU 与标量写回/SIMT TU 物理拆分编译。
+- **严禁对非 512B 对齐的 64B 写回使用 `WMode=1`（`38–194 µs` 一致性停顿）**：`WMode=1` 仅用于 `512B` 对齐大块写回，非对齐小块或零散尾块必须保持 `WMode=0`（L2 缓存写）；同理 `WMode=4` 禁用于非对齐不规则小元数据写回。
+
+---
+
+### 坑 34：同流混发 ACL/RT 启动污染与 SIMT-VF 禁用动态栈死锁
+
+- **禁止在同一 Stream 内混发 ACL（`dav-3510`）与 RT（`dav-c310-vec`）内核**：同流混发两种启动引擎会引入 `+100–360 ns` 上下文切换惩罚，对 `< 5 µs` 极短核造成显著回退；同一算子快路径应统一启动引擎与目标架构。
+- **含 `__simt_vf__` 的模块严禁开启 `-mllvm -cce-dyn-kernel-stack-size=false`**：该选项仅对 Zero-SIMT 核安全，用于任何包含 `__simt_vf__` 的编译单元会直接导致 NPU 设备挂死（hang）。
+- **超短延迟核（`< 10 µs`）的 `< 4 KiB` 单页 `.o` 与 4B 对齐 `uint32_t*` MTE3**：热小核 `.o` 严格控制在 `4 KiB` 单页内可消除 `+65–180 ns` 冷 L1I 缺页；GM 偏移与长度满足 4B 对齐时优先用 `uint32_t*` MTE3 写回（避免逐字节写 `+150–350 ns` 惩罚，保留 `uint8_t*` 处理非对齐尾块）。
