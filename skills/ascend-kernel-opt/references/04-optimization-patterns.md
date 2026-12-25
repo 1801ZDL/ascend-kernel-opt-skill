@@ -185,3 +185,19 @@ $$\text{limit} \cdot \tanh\!\left(\frac{x}{\text{limit}}\right) = \text{limit} +
 - **片内 `vgather2` 单突发 NZ 打包 + 4-CO1 双矩阵 Ping-Pong**：
   - 避免大量碎裂的 32B Fractal-NZ 写回，改为先在 UB 内用 `vgather2` 完成 NZ 重排再单次连续突发写回；在多阶段 Cube+Vector 流水线中交错使用 4 槽 `CO1` 双矩阵 Ping-Pong 与零额外分配的 GM NZ 重载，可有效隐藏 AIC/AIV 同步延迟。
 - **独立精简 `.so` 隔离快路径**：将特化短核/快路径编入独立共享库，保持主模块已有 ELF 镜像 100% 逐字节零漂移，避免向大模板 TU 追加实例导致冷 L1 I-Cache 抖动或 `rtDevBinaryRegister` 布局偏移。
+
+---
+
+## 模式 14：VV 纯向量算子「下沉 Pure-CCE vs 留守高层框架」6 条体检表与超 196 MiB 混合 L2 策略
+
+- **6 条下沉体检表（命中任意 `2–3` 条即应从 AscendC 下沉至 Pure-CCE）**：
+  1. 总耗时 `1–50 µs`（框架启动/收尾税占 `10%–50%`）；
+  2. 冷 L2 且 `.text > 32 KiB` 触发高 `aiv_icache_miss_rate`；
+  3. 需高频跨核接力（硬件 FFTS `~0.15 µs` 替代软件 `SyncAll ~2 µs`）；
+  4. 异构子核需独立静态 UB 布局榨干 `248–256 KiB`；
+  5. 强依赖 `vsqz+vstur` / `WMODE=4` / `UST0/SPR_AR` 或活跃向量寄存器压至 `<= 24`；
+  6. 高层框架持续平台期且非计算税占半。
+  - **豁免准则**：耗时 `数百 µs ~ 数 ms` 的常规密集向量算子框架税 `< 1%`，留在 AscendC 或 TileLang + `SimdVF` 即可达到 `95%+` 硬件上限，无需徒增手写 UB/屏障维护成本。
+- **超 `196 MiB` 巨型输出混合 L2 写回（前段 `w_pol=0` + 尾段 `w_pol=4`）与精确 `r_pol=4` 边界**：
+  - 当输出工作集 `> 196 MiB` 时，全局 `w_pol=4`（`NOTALLOC_CLEAN`）反而回退 `9%–28%`；应采用前段 `w_pol=0` 分配、尾段切 `w_pol=4` 旁路的混合写回。
+  - `r_pol=4` 读旁路仅在 `total_bytes >= 16–32 MiB` 或 `(cols * elem_bytes) % 128 == 0 && total_bytes >= 512 KiB` 时启用；在 `<= 16 MiB` 非 128B 对齐张量上开启会因丢失边界缓存行复用而回退 `3%–15%`。

@@ -4,6 +4,10 @@ All notable changes to `ascend-kernel-opt-skill` will be documented in this file
 
 ## [Unreleased]
 
+- Distilled 5 silicon-verified `dav-3510` Pure-CCE decision checklist, >196 MiB hybrid L2, and ISA/compiler pitfall laws (2026-12-25 curation):
+  - `references/04-optimization-patterns.md` (Pattern 14): 6-criterion Pure-AIV (VV) decision checklist for lowering from AscendC to Pure-CCE (with `< 1%` framework-tax exemption rule for long dense ops), >196 MiB hybrid L2 writeback (front `w_pol=0` + tail `w_pol=4` vs global `w_pol=4` `-9%..-28%` regression), and exact aligned `r_pol=4` boundary (`>= 16–32 MiB` or `128B`-aligned `>= 512 KiB`).
+  - `references/05-pitfalls-and-sync-rules.md` (Pitfall #35): unaligned UB row-stride `vlds` `507035 / errcode 340` on `rows >= 2` & `plt_b16(..., POST_UPDATE)` mask clobbering, same-stream `dav-3510` ↔ `dav-c310-vec` ELF ISA switch poisoning (`+60–360 ns` even under Pure-RT), and CANN 9.1.0 `ccec` dynamic `__ubuf__` pointer arithmetic stack smashing (`exit 134`) across `__simd_vf__` calls (fix via `uintptr_t(BASE + off)`).
+
 - Distilled 4 critical silicon-verified `dav-3510` L2/DCache corruption, launch-engine, and SIMT-VF hang laws (2026-12-24 curation):
   - `references/05-pitfalls-and-sync-rules.md` (Pitfalls #33–#34): fatal `rmode=6u` destructive L2 invalidate-without-writeback corrupting caller dirty-L2 inputs (must use `4u`/`0u`), `--cce-no-dcache-flush` silent dirty-line drop on scalar `__gm__` cold fallback paths (isolate pure-DMA TUs from scalar-GM/SIMT TUs), `WMode=1` unaligned 64B write `38–194 µs` coherency stalls (`512B`-align only), same-stream ACL (`dav-3510`) ↔ RT (`dav-c310-vec`) `+100–360 ns` launch poisoning, `-cce-dyn-kernel-stack-size=false` device hang on `__simt_vf__` modules, and `< 4 KiB` single-page hot `.o` + 4B-aligned `uint32_t*` MTE3 latency rules.
 

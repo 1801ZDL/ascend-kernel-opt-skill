@@ -202,3 +202,11 @@
 - **禁止在同一 Stream 内混发 ACL（`dav-3510`）与 RT（`dav-c310-vec`）内核**：同流混发两种启动引擎会引入 `+100–360 ns` 上下文切换惩罚，对 `< 5 µs` 极短核造成显著回退；同一算子快路径应统一启动引擎与目标架构。
 - **含 `__simt_vf__` 的模块严禁开启 `-mllvm -cce-dyn-kernel-stack-size=false`**：该选项仅对 Zero-SIMT 核安全，用于任何包含 `__simt_vf__` 的编译单元会直接导致 NPU 设备挂死（hang）。
 - **超短延迟核（`< 10 µs`）的 `< 4 KiB` 单页 `.o` 与 4B 对齐 `uint32_t*` MTE3**：热小核 `.o` 严格控制在 `4 KiB` 单页内可消除 `+65–180 ns` 冷 L1I 缺页；GM 偏移与长度满足 4B 对齐时优先用 `uint32_t*` MTE3 写回（避免逐字节写 `+150–350 ns` 惩罚，保留 `uint8_t*` 处理非对齐尾块）。
+
+---
+
+### 坑 35：`vlds` 非对齐 UB 行步长、`plt_b16(POST_UPDATE)` 覆写、跨 ISA 污染与 CANN 9.1 栈破坏
+
+- **`vlds` 非对齐 UB 行步长（`rows >= 2`）触发 `507035 / errcode 340`**：多行向量载入必须保证 UB 行步长满足对齐约束；同时使用 `plt_b16(..., POST_UPDATE)` 后严禁继续复用被自增/覆写的原掩码变量，否则尾掩码清零引发 `inf` 或 `2×` 静默错数。
+- **Pure-RT 同流混发 `dav-3510` 与 `dav-c310-vec` ELF 仍触发 `+60–360 ns` ISA 污染**：即使全部统一为 `rtKernelLaunch`，只要同一条 Stream 上交错运行两种目标 ISA 编译的 ELF，仍会污染后续未改动内核的启动耗时；同一 Stream 内所有编译单元须统一单一目标 ISA。
+- **CANN 9.1.0 `ccec` 动态 `__ubuf__` 指针算术跨 `__simd_vf__` 触发编译期栈破坏（`exit 134`）**：旧版前端在跨 `__simd_vf__` 调用保留 `(__ubuf__ uint8_t*)base + dyn_off` 时会触发别名/DSE Pass 栈损坏；改用字面量基址做整型加法再强转 `uintptr_t(BASE + dyn_off)` 即可零开销规避（CANN 9.2.0 已修复）。
