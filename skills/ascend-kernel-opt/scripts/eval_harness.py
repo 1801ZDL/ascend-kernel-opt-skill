@@ -59,11 +59,47 @@ def _tail(text: str, max_lines: int = 20, max_chars: int = 1600) -> str:
     return joined
 
 
-def _select_auto_npu(exclude_csv: Optional[str], lock_dir: Path) -> str:
-    exclude = {x.strip() for x in (exclude_csv or "").split(",") if x.strip()}
+def _probe_npu_dvfs(dev_id: str, min_freq_ratio: float = 0.70) -> Dict[str, Any]:
+    """Query live AICore curFreq vs maxFreq via npu-smi to catch silent DVFS throttling (e.g. 100 MHz)."""
+    dev = dev_id.split(",")[0].strip()
+    info: Dict[str, Any] = {
+        "device": dev,
+        "cur_freq_mhz": 0,
+        "max_freq_mhz": 0,
+        "temp_c": -1,
+        "throttled": False,
+    }
     try:
-        out = subprocess.check_output(["npu-smi", "info"], text=True, stderr=subprocess.DEVNULL, timeout=5)
+        c = subprocess.check_output(
+            ["npu-smi", "info", "-t", "common", "-i", dev],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        mf = re.search(r"Aicore Freq\(MHZ\)\s*:\s*(\d+)", c)
+        cf = re.search(r"Aicore curFreq\(MHZ\)\s*:\s*(\d+)", c)
+        tp = re.search(r"Temperature\(C\)\s*:\s*(\d+)", c)
+        max_f = int(mf.group(1)) if mf else 0
+        cur_f = int(cf.group(1)) if cf else 0
+        temp = int(tp.group(1)) if tp else -1
+        info["max_freq_mhz"] = max_f
+        info["cur_freq_mhz"] = cur_f
+        info["temp_c"] = temp
+        if max_f > 0 and cur_f > 0 and cur_f < int(max_f * min_freq_ratio):
+            info["throttled"] = True
     except Exception:
+        pass
+    return info
+
+
+def _select_auto_npu(exclude_csv: Optional[str], lock_dir: Path, min_freq_ratio: float = 0.70) -> str:
+    import glob
+
+    exclude = {x.strip() for x in (exclude_csv or "").split(",") if x.strip()}
+    dev_ids = sorted(
+        {int(m.group(1)) for p in glob.glob("/dev/davinci[0-9]*") if (m := re.search(r"davinci(\d+)$", p))}
+    )
+    if not dev_ids:
         return "0"
 
     def _is_locked(dev_id: str) -> bool:
@@ -80,25 +116,18 @@ def _select_auto_npu(exclude_csv: Optional[str], lock_dir: Path) -> str:
         except Exception:
             return False
 
-    candidates: List[Tuple[int, int, int, int]] = []
-    current_id: Optional[str] = None
-    for line in out.splitlines():
-        m_dev = re.match(r"^\|\s*(\d+)\s+\S+", line)
-        if m_dev and "NPU" not in line and "Chip" not in line:
-            current_id = m_dev.group(1)
+    candidates: List[Tuple[int, int, int, int, int]] = []
+    for did in dev_ids:
+        s_id = str(did)
+        if s_id in exclude:
             continue
-        if current_id is not None and "/" in line:
-            nums = re.findall(r"(\d+)\s*/\s*(\d+)", line)
-            pcts = re.findall(r"\|\s*\d+\s+\S+\s+\|\s*(\d+)\s+", line)
-            ai_util = int(pcts[0]) if pcts else 0
-            mem_used = int(nums[-1][0]) if nums else 0
-            if current_id not in exclude:
-                candidates.append((1 if _is_locked(current_id) else 0, ai_util, mem_used, int(current_id)))
-            current_id = None
+        dvfs = _probe_npu_dvfs(s_id, min_freq_ratio=min_freq_ratio)
+        unhealthy = 1 if (dvfs["throttled"] or (dvfs["max_freq_mhz"] == 0 and dvfs["cur_freq_mhz"] == 0)) else 0
+        candidates.append((unhealthy, 1 if _is_locked(s_id) else 0, dvfs["temp_c"] if dvfs["temp_c"] >= 0 else 999, 0, did))
     if not candidates:
         return "0"
     candidates.sort()
-    return str(candidates[0][3])
+    return str(candidates[0][4])
 
 
 @contextlib.contextmanager
@@ -511,6 +540,26 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
             dev_env = {"ASCEND_RT_VISIBLE_DEVICES": locked_dev} if locked_dev is not None else {}
             if locked_dev is not None:
                 verdict["npu_device"] = locked_dev
+                dvfs = _probe_npu_dvfs(locked_dev, min_freq_ratio=args.min_freq_ratio)
+                verdict["dvfs"] = dvfs
+                dev_env["NPU_CUR_FREQ_MHZ"] = str(dvfs["cur_freq_mhz"])
+                dev_env["NPU_MAX_FREQ_MHZ"] = str(dvfs["max_freq_mhz"])
+                dev_env["NPU_DVFS_THROTTLED"] = "1" if dvfs["throttled"] else "0"
+                if dvfs["throttled"] and not args.allow_throttled:
+                    verdict["verdict"] = "ABORT_DVFS_THROTTLED"
+                    verdict["reason"] = (
+                        f"NPU {locked_dev} is silently DVFS-throttled ({dvfs['cur_freq_mhz']}/{dvfs['max_freq_mhz']} MHz, "
+                        f"temp={dvfs['temp_c']}C). Aborting without rollback or dead_end publish; "
+                        f"re-run on a full-clock card or pass --allow-throttled with --baseline-cmd for same-window ratio mode."
+                    )
+                    return verdict
+                if dvfs["throttled"] and not args.baseline_cmd:
+                    verdict["verdict"] = "ABORT_DVFS_THROTTLED"
+                    verdict["reason"] = (
+                        f"NPU {locked_dev} is DVFS-throttled ({dvfs['cur_freq_mhz']}/{dvfs['max_freq_mhz']} MHz); "
+                        f"--allow-throttled requires --baseline-cmd (same-window ABBA ratio) and forbids historical absolute comparison."
+                    )
+                    return verdict
 
             # Stage 2: Correctness & determinism gate
             if args.verify_cmd:
@@ -659,6 +708,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--lock-timeout", type=int, default=0, help="Seconds to wait for NPU lock (0 = wait indefinitely)")
     ap.add_argument("--lock-dir", help="Custom directory for NPU lock files")
     ap.add_argument("--npu-exclude", help="Comma-separated NPU IDs to exclude when --npu-lock auto")
+    ap.add_argument("--min-freq-ratio", type=float, default=0.70, help="npu-guard min curFreq/maxFreq ratio before DVFS throttle abort (default: 0.70)")
+    ap.add_argument("--allow-throttled", action="store_true", help="Allow same-window --baseline-cmd ABBA on a DVFS-throttled card (never rolls back on abort)")
 
     ap.add_argument("--build-timeout", type=int, default=300)
     ap.add_argument("--verify-timeout", type=int, default=300)

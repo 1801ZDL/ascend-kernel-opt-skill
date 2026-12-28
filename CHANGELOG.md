@@ -4,6 +4,10 @@ All notable changes to `ascend-kernel-opt-skill` will be documented in this file
 
 ## [Unreleased]
 
+- Added **`npu-guard` Silent DVFS-Throttle Protection** & **KB Hardware-Scope / Tiered Retrieval Upgrade** (`with_npu_lock.sh`, `eval_harness.py`, `kb_sync.py`, `kb_mcp_server.py`):
+  - `with_npu_lock.sh` & `eval_harness.py`: 1-second `npu-smi info -t common` `curFreq/maxFreq` probe automatically skips DVFS-throttled cards (e.g. silent `100 MHz` lock) during `--device auto`, surfaces live frequency status in `--status`, and aborts (`exit 75` / `ABORT_DVFS_THROTTLED` without rollback or `dead_end` publish) unless `--allow-throttled` is explicitly paired with same-window `--baseline-cmd` ABBA ratio mode.
+  - `kb_sync.py` & `kb_mcp_server.py` (`INDEX_SCHEMA_VERSION = "5"`, 100% backward-compatible): added structured `kernel_type` (`AIV` / `AIC` / `MIX` / `general`) and `core_count` fields to `kb_publish` / `kb_search` / `kb_playbook`, and introduced tiered retrieval ranking (`verified-law` for `promoted`/`verified`/`general`/reproduced cards ranked strictly above single-operator `local-note` cards).
+
 - Distilled 5 silicon-verified `dav-3510` Pure-CCE decision checklist, >196 MiB hybrid L2, and ISA/compiler pitfall laws (2026-12-25 curation):
   - `references/04-optimization-patterns.md` (Pattern 14): 6-criterion Pure-AIV (VV) decision checklist for lowering from AscendC to Pure-CCE (with `< 1%` framework-tax exemption rule for long dense ops), >196 MiB hybrid L2 writeback (front `w_pol=0` + tail `w_pol=4` vs global `w_pol=4` `-9%..-28%` regression), and exact aligned `r_pol=4` boundary (`>= 16–32 MiB` or `128B`-aligned `>= 512 KiB`).
   - `references/05-pitfalls-and-sync-rules.md` (Pitfall #35): unaligned UB row-stride `vlds` `507035 / errcode 340` on `rows >= 2` & `plt_b16(..., POST_UPDATE)` mask clobbering, same-stream `dav-3510` ↔ `dav-c310-vec` ELF ISA switch poisoning (`+60–360 ns` even under Pure-RT), and CANN 9.1.0 `ccec` dynamic `__ubuf__` pointer arithmetic stack smashing (`exit 134`) across `__simd_vf__` calls (fix via `uintptr_t(BASE + off)`).

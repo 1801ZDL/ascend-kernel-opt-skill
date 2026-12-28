@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 SCHEMA_VERSION = 1
-INDEX_SCHEMA_VERSION = "4"
+INDEX_SCHEMA_VERSION = "5"
 KB_MARKER_FILE = ".ascend-kb.json"
 INDEX_DB_FILE = ".kb_index.sqlite"
 LOCK_FILE = ".kb_sync.lock"
@@ -928,6 +928,8 @@ def serialize_card_markdown(meta: Dict[str, Any], body: str) -> str:
         "frontend",
         "soc",
         "cann",
+        "kernel_type",
+        "core_count",
         "bottleneck",
         "before_us",
         "after_us",
@@ -1045,6 +1047,8 @@ def _open_index(kb_repo: Path) -> sqlite3.Connection:
             frontend TEXT NOT NULL,
             soc TEXT NOT NULL,
             cann TEXT NOT NULL,
+            kernel_type TEXT NOT NULL DEFAULT '',
+            core_count TEXT NOT NULL DEFAULT '',
             bottleneck TEXT NOT NULL,
             before_us REAL,
             after_us REAL,
@@ -1184,6 +1188,8 @@ def rebuild_index_incremental(kb_repo: Path, include_core: bool = True) -> Dict[
                     str(meta.get("frontend") or "general"),
                     str(meta.get("soc") or "unknown"),
                     str(meta.get("cann") or "unknown"),
+                    str(meta.get("kernel_type") or ""),
+                    str(meta.get("core_count") or ""),
                     str(meta.get("bottleneck") or "general"),
                     float(before_us) if isinstance(before_us, (int, float)) else None,
                     float(after_us) if isinstance(after_us, (int, float)) else None,
@@ -1208,12 +1214,12 @@ def rebuild_index_incremental(kb_repo: Path, include_core: bool = True) -> Dict[
                 con.execute(
                     """
                     INSERT OR REPLACE INTO cards (
-                        id, rel_path, type, title, operator, frontend, soc, cann, bottleneck,
+                        id, rel_path, type, title, operator, frontend, soc, cann, kernel_type, core_count, bottleneck,
                         before_us, after_us, speedup, metric_note, cold_l2, accuracy_pass,
                         shape_regime, author, created_at, status, supersedes_json, tags_json,
                         warnings_json, summary, trigger_bounds, anti_conditions, general_principle,
                         actionable_recipe, body
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     row_vals,
                 )
@@ -1228,6 +1234,8 @@ def rebuild_index_incremental(kb_repo: Path, include_core: bool = True) -> Dict[
                             str(meta.get("title") or ""),
                             str(meta.get("operator") or ""),
                             str(meta.get("frontend") or ""),
+                            str(meta.get("kernel_type") or ""),
+                            str(meta.get("core_count") or ""),
                             str(meta.get("bottleneck") or ""),
                             tags_str,
                             str(meta.get("summary") or ""),
@@ -1520,16 +1528,27 @@ def _aggregate_verifications(con: sqlite3.Connection, card_id: str, base_status:
     }
 
 
+def _compute_card_tier(eff_status: str, operator: str, reproduced_count: int) -> str:
+    st = (eff_status or "").lower()
+    if st in ("promoted", "verified") or (operator or "").strip().lower() == "general" or reproduced_count >= 1:
+        return "verified-law"
+    return "local-note"
+
+
 def _row_to_card_summary(con: sqlite3.Connection, row: sqlite3.Row, include_body: bool = False) -> Dict[str, Any]:
     agg = _aggregate_verifications(con, row["id"], row["status"])
+    tier = _compute_card_tier(agg["effective_status"], row["operator"], agg["reproduced_count"])
     item: Dict[str, Any] = {
         "id": row["id"],
         "type": row["type"],
+        "tier": tier,
         "title": row["title"],
         "operator": row["operator"],
         "frontend": row["frontend"],
         "soc": row["soc"],
         "cann": row["cann"],
+        "kernel_type": row["kernel_type"],
+        "core_count": row["core_count"],
         "bottleneck": row["bottleneck"],
         "before_us": row["before_us"],
         "after_us": row["after_us"],
@@ -1726,6 +1745,7 @@ def _query_cards_filtered(
     frontend: Optional[str],
     card_type: Optional[str],
     bottleneck: Optional[str],
+    kernel_type: Optional[str] = None,
     include_dead_ends: bool,
     wanted_status: Optional[str],
     show_obsolete: bool,
@@ -1748,6 +1768,10 @@ def _query_cards_filtered(
     if bottleneck:
         where.append("LOWER(c.bottleneck) LIKE ?")
         params.append(f"%{bottleneck.strip().lower()}%")
+    if kernel_type:
+        kt = kernel_type.strip().lower()
+        where.append("(LOWER(c.kernel_type) = ? OR LOWER(c.kernel_type) = 'general' OR c.kernel_type = '')")
+        params.append(kt)
 
     fetch_cap = max(limit * 5, 50)
     rows: List[sqlite3.Row] = []
@@ -1794,7 +1818,8 @@ def _query_cards_filtered(
     results: List[Dict[str, Any]] = []
     hidden_obsolete_count = 0
     skip_ids = exclude_ids or set()
-    for r in rows:
+    candidates_scored: List[Tuple[int, int, Dict[str, Any]]] = []
+    for idx, r in enumerate(rows):
         if r["id"] in skip_ids:
             continue
         summary_obj = _row_to_card_summary(con, r, include_body=False)
@@ -1804,8 +1829,11 @@ def _query_cards_filtered(
             continue
         if wanted_status and eff_st != wanted_status:
             continue
-        if len(results) < limit:
-            results.append(summary_obj)
+        # Tiered retrieval: prioritize verified-law (promoted/verified/general) above local-note
+        tier_rank = 0 if summary_obj.get("tier") == "verified-law" else 1
+        candidates_scored.append((tier_rank, idx, summary_obj))
+    candidates_scored.sort(key=lambda t: (t[0], t[1]))
+    results = [t[2] for t in candidates_scored[:limit]]
     return results, hidden_obsolete_count
 
 
@@ -1816,6 +1844,7 @@ def kb_search(
     frontend: Optional[str] = None,
     card_type: Optional[str] = None,
     bottleneck: Optional[str] = None,
+    kernel_type: Optional[str] = None,
     status: Optional[str] = None,
     include_dead_ends: bool = True,
     include_obsolete: bool = False,
@@ -1855,6 +1884,7 @@ def kb_search(
                 frontend=frontend,
                 card_type=card_type,
                 bottleneck=bottleneck,
+                kernel_type=kernel_type,
                 include_dead_ends=include_dead_ends,
                 wanted_status=wanted_status,
                 show_obsolete=show_obsolete,
@@ -1879,6 +1909,7 @@ def kb_search(
                     frontend=frontend,
                     card_type=card_type,
                     bottleneck=bottleneck,
+                    kernel_type=kernel_type,
                     include_dead_ends=include_dead_ends,
                     wanted_status=wanted_status,
                     show_obsolete=show_obsolete,
@@ -2376,6 +2407,8 @@ def kb_publish(
         else:
             tags = [str(t).strip() for t in raw_tags if str(t).strip()]
 
+        raw_kt = str(payload.get("kernel_type") or "").strip()
+        norm_kt = raw_kt.upper() if raw_kt.lower() in ("aiv", "aic", "mix") else raw_kt
         meta: Dict[str, Any] = {
             "id": card_id,
             "type": str(payload["type"]).strip().lower(),
@@ -2384,6 +2417,8 @@ def kb_publish(
             "frontend": str(payload["frontend"]).strip().lower(),
             "soc": str(payload["soc"]).strip(),
             "cann": str(payload["cann"]).strip(),
+            "kernel_type": norm_kt or None,
+            "core_count": str(payload.get("core_count") or "").strip() or None,
             "bottleneck": str(payload["bottleneck"]).strip(),
             "before_us": float(before_us) if isinstance(before_us, (int, float)) else None,
             "after_us": float(after_us) if isinstance(after_us, (int, float)) else None,
@@ -2796,6 +2831,7 @@ def kb_playbook(
     bottleneck: Optional[str] = None,
     card_type: Optional[str] = None,
     operator: Optional[str] = None,
+    kernel_type: Optional[str] = None,
     include_dead_ends: bool = True,
     only_verified: bool = False,
     max_per_group: int = 8,
@@ -2831,6 +2867,9 @@ def kb_playbook(
             if operator:
                 where.append("LOWER(operator) LIKE ?")
                 params.append(f"%{operator.strip().lower()}%")
+            if kernel_type:
+                where.append("(LOWER(kernel_type) = ? OR LOWER(kernel_type) = 'general' OR kernel_type = '')")
+                params.append(kernel_type.strip().lower())
             if not include_dead_ends:
                 where.append("LOWER(type) != 'dead_end'")
 
@@ -2857,12 +2896,12 @@ def kb_playbook(
             repo, kernel_repo=kernel_repo, skill_repo=skill_repo, force=force_pull, no_pull=no_pull
         )
 
-    def _sort_key(c: Dict[str, Any]) -> Tuple[int, int, float, str]:
+    def _sort_key(c: Dict[str, Any]) -> Tuple[int, int, int, float, str]:
+        tier_rank = 0 if c.get("tier") == "verified-law" else 1
         sr = status_rank.get(c["status"].lower(), 9)
         rep = -int(c.get("reproduced_count") or 0)
         sp = -float(c.get("speedup") or 0.0)
-        # Newer created_at preferred via inverted sort later; use simple reverse trick via second pass
-        return (sr, rep, sp, "")
+        return (tier_rank, sr, rep, sp, "")
 
     active.sort(key=lambda c: c.get("created_at") or "", reverse=True)
     active.sort(key=_sort_key)
@@ -2879,9 +2918,12 @@ def kb_playbook(
         entry = {
             "card_id": c["id"],
             "type": c["type"],
+            "tier": c.get("tier", "local-note"),
             "status": c["status"],
             "verified_count": c["reproduced_count"],
             "operator": c["operator"],
+            "kernel_type": c.get("kernel_type") or "",
+            "core_count": c.get("core_count") or "",
             "title": c["title"],
             "perf": perf,
             "trigger_bounds": c.get("trigger_bounds") or "",
@@ -2910,6 +2952,9 @@ def kb_playbook(
                 md_lines.append("**Proven Wins & Tricks:**")
                 for e in bucket["wins_and_tricks"]:
                     perf_tag = f" | `{e['perf']}`" if e["perf"] else ""
+                    hw_parts = [p for p in (e.get("kernel_type"), e.get("core_count")) if p]
+                    hw_tag = f" | `{'/'.join(hw_parts)}`" if hw_parts else ""
+                    tier_tag = f"{e.get('tier', 'local-note')}/" if e.get("tier") == "verified-law" else ""
                     extra = []
                     if e["trigger_bounds"]:
                         extra.append(f"  - Trigger: {e['trigger_bounds']}")
@@ -2919,8 +2964,8 @@ def kb_playbook(
                         extra.append(f"  - Principle: {e['general_principle']}")
                     extra.append(f"  - Recipe: {e['recipe']}")
                     md_lines.append(
-                        f"- [{e['status']}{'(v' + str(e['verified_count']) + ')' if e['verified_count'] else ''}] "
-                        f"**{e['title']}** (`{e['operator']}`{perf_tag}, id=`{e['card_id']}`)\n"
+                        f"- [{tier_tag}{e['status']}{'(v' + str(e['verified_count']) + ')' if e['verified_count'] else ''}] "
+                        f"**{e['title']}** (`{e['operator']}`{hw_tag}{perf_tag}, id=`{e['card_id']}`)\n"
                         + "\n".join(extra)
                     )
             if bucket["dead_ends_and_pitfalls"]:
