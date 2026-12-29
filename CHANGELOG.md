@@ -4,6 +4,10 @@ All notable changes to `ascend-kernel-opt-skill` will be documented in this file
 
 ## [Unreleased]
 
+- Distilled 6 silicon-verified `dav-3510` vector dual-issue, I-Cache prefetch alignment, `WMode=1` dual-regime, SIMT UB cap, FP16 2-plane FTZ, and `PipeBarrier` laws (2026-12-29 curation):
+  - `references/04-optimization-patterns.md` (Pattern 15): per-module `-mllvm -cce-aicore-vec-misched=1` + `VLOOP <= 512` insns (`-8%..-20%` vector cycles), tail cold-NOP pinning scalar `END @ 0x*fc` (`dNOP=0B`, `5×` lower short-kernel L1I miss rate), and MTE3 `WMode=1` (`NORMAL_LAST_VICTIM`) dual working-set boundaries (`>= 160 MiB` with `RMode=4` or `[512 KiB, 8.5 MiB]`, off in `(8.5 MiB, 160 MiB)` and `<= 256 KiB`).
+  - `references/05-pitfalls-and-sync-rules.md` (Pitfall #36): `__simt_vf__` `dynUBufSize <= 184 KiB` hard cap (`EE1017`) + `VLDI->VSTI` RAW stall + `kStNotAllocCi` `2.29×` write-BW collapse without `>= 256 MiB` read table, unscaled FP16 `hi+lo` 2-plane Cube subnormal FTZ below `|x| < 0.125`, and silent no-op `PipeBarrier<PIPE_MTE2/MTE3>()` in custom Pure-CCE wrappers.
+
 - Added **`npu-guard` Silent DVFS-Throttle Protection** & **KB Hardware-Scope / Tiered Retrieval Upgrade** (`with_npu_lock.sh`, `eval_harness.py`, `kb_sync.py`, `kb_mcp_server.py`):
   - `with_npu_lock.sh` & `eval_harness.py`: 1-second `npu-smi info -t common` `curFreq/maxFreq` probe automatically skips DVFS-throttled cards (e.g. silent `100 MHz` lock) during `--device auto`, surfaces live frequency status in `--status`, and aborts (`exit 75` / `ABORT_DVFS_THROTTLED` without rollback or `dead_end` publish) unless `--allow-throttled` is explicitly paired with same-window `--baseline-cmd` ABBA ratio mode.
   - `kb_sync.py` & `kb_mcp_server.py` (`INDEX_SCHEMA_VERSION = "5"`, 100% backward-compatible): added structured `kernel_type` (`AIV` / `AIC` / `MIX` / `general`) and `core_count` fields to `kb_publish` / `kb_search` / `kb_playbook`, and introduced tiered retrieval ranking (`verified-law` for `promoted`/`verified`/`general`/reproduced cards ranked strictly above single-operator `local-note` cards).

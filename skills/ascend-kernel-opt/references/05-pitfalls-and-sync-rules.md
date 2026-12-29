@@ -210,3 +210,11 @@
 - **`vlds` 非对齐 UB 行步长（`rows >= 2`）触发 `507035 / errcode 340`**：多行向量载入必须保证 UB 行步长满足对齐约束；同时使用 `plt_b16(..., POST_UPDATE)` 后严禁继续复用被自增/覆写的原掩码变量，否则尾掩码清零引发 `inf` 或 `2×` 静默错数。
 - **Pure-RT 同流混发 `dav-3510` 与 `dav-c310-vec` ELF 仍触发 `+60–360 ns` ISA 污染**：即使全部统一为 `rtKernelLaunch`，只要同一条 Stream 上交错运行两种目标 ISA 编译的 ELF，仍会污染后续未改动内核的启动耗时；同一 Stream 内所有编译单元须统一单一目标 ISA。
 - **CANN 9.1.0 `ccec` 动态 `__ubuf__` 指针算术跨 `__simd_vf__` 触发编译期栈破坏（`exit 134`）**：旧版前端在跨 `__simd_vf__` 调用保留 `(__ubuf__ uint8_t*)base + dyn_off` 时会触发别名/DSE Pass 栈损坏；改用字面量基址做整型加法再强转 `uintptr_t(BASE + dyn_off)` 即可零开销规避（CANN 9.2.0 已修复）。
+
+---
+
+### 坑 36：SIMT `184 KiB` 动态 UB 上限、FP16 无缩放 2-Plane 副规范 FTZ 与手写 `PipeBarrier` 空操作
+
+- **含 `__simt_vf__` 的核 `dynUBufSize` 硬上限为 `184 KiB`（超出报 `EE1017`）**：`__simt_vf__` 需预留 `~64 KiB` SIMT 栈 + `8 KiB` 静态 UB（仅纯 AVE 无 SIMT 核可用 `208–240 KiB`）；同时窄行（`1–2` 向量/行）UB Gather 应走纯 `PIPE_V` 多行 `asc_gather` 而非单行 `VLDI->VSTI`（防 `~18 cyc` RAW 停顿），且无 `>= 256 MiB` L2 多命中读表时禁用 `kStNotAllocCi`（防写带宽回退 `2.29×`）。
+- **无缩放 FP16 `hi+lo` 2-Plane Cube 仿真在 `|x| < 0.125` 触发副规范 FTZ 精度崩溃**：IEEE FP16 仅 5-bit 指数（`min_normal = 6.1035e-5`），`|x| < 2^11 * min_normal = 0.125` 时低平面 `half(x - hi)` 会被 FTZ 直接清零，退化回 10-bit 精度；无缩放 2-Plane 仅适用于 BF16（8-bit 指数），FP16 必须采用动态 2 次幂缩放或精确回退路径。
+- **自定义 Pure-CCE 封装中 `PipeBarrier<PIPE_MTE2/MTE3>()` 静默折叠为空操作**：若模板屏障仅特化了 `PIPE_ALL`/`PIPE_FIX`/`PIPE_M`，未特化管线会在零编译告警下变成 no-op，导致隐蔽 MTE2/MTE3 竞争与非确定性；所有管线枚举必须显式映射并以 `static_assert` 兜底。

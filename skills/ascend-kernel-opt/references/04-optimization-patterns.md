@@ -201,3 +201,14 @@ $$\text{limit} \cdot \tanh\!\left(\frac{x}{\text{limit}}\right) = \text{limit} +
 - **超 `196 MiB` 巨型输出混合 L2 写回（前段 `w_pol=0` + 尾段 `w_pol=4`）与精确 `r_pol=4` 边界**：
   - 当输出工作集 `> 196 MiB` 时，全局 `w_pol=4`（`NOTALLOC_CLEAN`）反而回退 `9%–28%`；应采用前段 `w_pol=0` 分配、尾段切 `w_pol=4` 旁路的混合写回。
   - `r_pol=4` 读旁路仅在 `total_bytes >= 16–32 MiB` 或 `(cols * elem_bytes) % 128 == 0 && total_bytes >= 512 KiB` 时启用；在 `<= 16 MiB` 非 128B 对齐张量上开启会因丢失边界缓存行复用而回退 `3%–15%`。
+
+---
+
+## 模式 15：向量双发射调度、标量 `END @ 0x*fc` 零缝隙预取与 `WMode=1` 双工作集区间
+
+- **按模块开启 `-mllvm -cce-aicore-vec-misched=1` + `VLOOP <= 512` 指令**：
+  - 默认 `vec-misched=2` 会聚拢同类向量指令破坏 1:1 双发射交替；对已手工交错且活跃累加器 `>= 3`、单 `VLOOP <= 512` 指令（适配 `2 KiB` VF loop buffer）的 Pure-CCE 向量模块单独启用 `-mllvm -cce-aicore-vec-misched=1`，可降低向量周期 `8%–20%`（简单单行小核勿全局开启，单 `VLOOP` 严禁超 512 指令）。
+- **尾部冷 NOP 钉住标量 `END @ 0x*fc`（`dNOP=0B`）消除短核 I-Cache 预取悬崖**：
+  - 对 `.text < 10 KiB`、耗时 `< 8 µs` 的 Pure-CCE 短核，标量 `END` 与首个 VF 头（`0x*00 SEND / 0x*08 VF0`）之间的死 NOP 缝隙会破坏下一块 I-Cache 预取，使 `icache_miss_rate` 飙升 `5×`（`~2% → 11–13%`）；在核尾部永不执行的冷分支放入对齐 NOP 将标量 `END` 精准钉在 `0x*fc`（`0B` 缝隙），可零热路径代价省去 `0.2–1.1 µs`（严禁放在核顶部早退路径以免把热循环顶出 Page-0）。
+- **MTE3 `WMode=1`（`NORMAL_LAST_VICTIM`）双有效工作集区间**：
+  - 仅在 **`In+Out >= 160 MiB`**（配流式输入 `RMode=4`）或 **`[512 KiB, 8.5 MiB]`** 两个区间开启 `WMode=1`；中间 `(8.5 MiB, 160 MiB)` L2 复用窗口及 `<= 256 KiB` 极小输出严格禁用（避免挤出可复用输入行或触发非对齐小写回退）。
