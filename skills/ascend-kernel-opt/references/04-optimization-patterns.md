@@ -212,3 +212,14 @@ $$\text{limit} \cdot \tanh\!\left(\frac{x}{\text{limit}}\right) = \text{limit} +
   - 对 `.text < 10 KiB`、耗时 `< 8 µs` 的 Pure-CCE 短核，标量 `END` 与首个 VF 头（`0x*00 SEND / 0x*08 VF0`）之间的死 NOP 缝隙会破坏下一块 I-Cache 预取，使 `icache_miss_rate` 飙升 `5×`（`~2% → 11–13%`）；在核尾部永不执行的冷分支放入对齐 NOP 将标量 `END` 精准钉在 `0x*fc`（`0B` 缝隙），可零热路径代价省去 `0.2–1.1 µs`（严禁放在核顶部早退路径以免把热循环顶出 Page-0）。
 - **MTE3 `WMode=1`（`NORMAL_LAST_VICTIM`）双有效工作集区间**：
   - 仅在 **`In+Out >= 160 MiB`**（配流式输入 `RMode=4`）或 **`[512 KiB, 8.5 MiB]`** 两个区间开启 `WMode=1`；中间 `(8.5 MiB, 160 MiB)` L2 复用窗口及 `<= 256 KiB` 极小输出严格禁用（避免挤出可复用输入行或触发非对齐小写回退）。
+
+---
+
+## 模式 16：UB 冲突归约消除（4 行寄存器前递 / 2 轮 SIMT 锦标赛选举）与无循环标量入口 `cold` 瘦身
+
+- **UB 驻留 `vscatter` 更新/归约：4 行顺序寄存器前递（减少 `75%` `VST_VLD` 屏障）**：
+  - 当 UB 内 `vscatter` 归约循环受限于每步 `mem_bar(VST_VLD)`（`u_rows >= 4`）时，展开 4 行并在寄存器内完成同索引冲突前递，可消除 `75%` 屏障停顿（最高提速 `2.37×`）。
+- **宽行索引归约（`<= 176 KiB` SIMT UB）：2 轮 SIMT 锦标赛 Owner 选举替代 UB `atomicAdd`**：
+  - 当宽行索引归约触及 UB `atomicAdd` 吞吐天花板时，用 2 轮无原子 SIMT 锦标赛选出每索引 Owner 并归约，可突破原子瓶颈（典型加速 `~1.62×`）。
+- **无循环标量入口标记 `__attribute__((cold))` 将 `HotVf` 拉回 Page-0**：
+  - 对 `< 10 µs` 短核，将无循环标量入口桩标记 `__attribute__((cold))` 可把 `HotVf` 前移 `1.8–3.5 KiB` 落入 Page-0；**严禁**对含热点循环的标量 `main` 加 `cold`（会触发 LLVM `-Os` 循环退化）。

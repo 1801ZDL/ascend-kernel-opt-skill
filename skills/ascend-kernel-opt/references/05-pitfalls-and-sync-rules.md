@@ -218,3 +218,10 @@
 - **含 `__simt_vf__` 的核 `dynUBufSize` 硬上限为 `184 KiB`（超出报 `EE1017`）**：`__simt_vf__` 需预留 `~64 KiB` SIMT 栈 + `8 KiB` 静态 UB（仅纯 AVE 无 SIMT 核可用 `208–240 KiB`）；同时窄行（`1–2` 向量/行）UB Gather 应走纯 `PIPE_V` 多行 `asc_gather` 而非单行 `VLDI->VSTI`（防 `~18 cyc` RAW 停顿），且无 `>= 256 MiB` L2 多命中读表时禁用 `kStNotAllocCi`（防写带宽回退 `2.29×`）。
 - **无缩放 FP16 `hi+lo` 2-Plane Cube 仿真在 `|x| < 0.125` 触发副规范 FTZ 精度崩溃**：IEEE FP16 仅 5-bit 指数（`min_normal = 6.1035e-5`），`|x| < 2^11 * min_normal = 0.125` 时低平面 `half(x - hi)` 会被 FTZ 直接清零，退化回 10-bit 精度；无缩放 2-Plane 仅适用于 BF16（8-bit 指数），FP16 必须采用动态 2 次幂缩放或精确回退路径。
 - **自定义 Pure-CCE 封装中 `PipeBarrier<PIPE_MTE2/MTE3>()` 静默折叠为空操作**：若模板屏障仅特化了 `PIPE_ALL`/`PIPE_FIX`/`PIPE_M`，未特化管线会在零编译告警下变成 no-op，导致隐蔽 MTE2/MTE3 竞争与非确定性；所有管线枚举必须显式映射并以 `static_assert` 兜底。
+
+---
+
+### 坑 37：MTE3 `WMode=1` 非 128B 对齐硬件挂死与 `VF0 @ 0x0800` L1I 组冲突
+
+- **严禁对非 128B 对齐的地址或字节长度发射 `WMode=1` MTE3 写回（硬件挂死）**：在质数/奇数尺寸尾块上，只要目标地址或突发长度不满足 128B 对齐，发射 `WMode=1` 会直接导致 MTE3 硬件挂死；必须用 `(((uintptr_t)dst | len_b) & 127u) == 0u` 严格守卫，非对齐尾块回退 `WMode=0`。
+- **单入口多循环 VF 核避开 `VF0 @ 0x0800` L1I 冲突 & `< 3 µs` 微核慎用显式 `DCCI`**：将 `VF0` 错开 `0x0800` 偏移可消除 L1I 组冲突；对 `< 3 µs` 纯 DMA 微核，用显式 `DCCI` 替代 `--cce-no-dcache-flush` 会带来显著延迟退化；同时中等行数归约避免盲目跨多簇边界拉大 `blks`（如 `32 → 64` 触发扇出崖）。

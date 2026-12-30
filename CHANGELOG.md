@@ -4,6 +4,10 @@ All notable changes to `ascend-kernel-opt-skill` will be documented in this file
 
 ## [Unreleased]
 
+- Distilled 4 silicon-verified `dav-3510` UB conflict-reduction, Page-0 `cold`-stub, `WMode=1` 128B-hang guard, and `VF0 @ 0x0800` L1I laws (2026-12-30 curation):
+  - `references/04-optimization-patterns.md` (Pattern 16): 4-row in-order register forwarding (`-75%` `VST_VLD` barriers, up to `2.37×`), 2-round SIMT tournament owner-election (`~1.62×` over UB `atomicAdd` ceiling), and `__attribute__((cold))` on loop-free scalar entry stubs to pull `HotVf` onto Page-0.
+  - `references/05-pitfalls-and-sync-rules.md` (Pitfall #37): MTE3 `WMode=1` hardware hang on non-128B-aligned destination or prime-sized tail length (strict `(((uintptr_t)dst | len_b) & 127u) == 0u` guard), `VF0 @ 0x0800` L1I set-conflict avoidance, and `< 3 µs` micro-kernel explicit `DCCI` / multi-cluster fanout guards.
+
 - Distilled 6 silicon-verified `dav-3510` vector dual-issue, I-Cache prefetch alignment, `WMode=1` dual-regime, SIMT UB cap, FP16 2-plane FTZ, and `PipeBarrier` laws (2026-12-29 curation):
   - `references/04-optimization-patterns.md` (Pattern 15): per-module `-mllvm -cce-aicore-vec-misched=1` + `VLOOP <= 512` insns (`-8%..-20%` vector cycles), tail cold-NOP pinning scalar `END @ 0x*fc` (`dNOP=0B`, `5×` lower short-kernel L1I miss rate), and MTE3 `WMode=1` (`NORMAL_LAST_VICTIM`) dual working-set boundaries (`>= 160 MiB` with `RMode=4` or `[512 KiB, 8.5 MiB]`, off in `(8.5 MiB, 160 MiB)` and `<= 256 KiB`).
   - `references/05-pitfalls-and-sync-rules.md` (Pitfall #36): `__simt_vf__` `dynUBufSize <= 184 KiB` hard cap (`EE1017`) + `VLDI->VSTI` RAW stall + `kStNotAllocCi` `2.29×` write-BW collapse without `>= 256 MiB` read table, unscaled FP16 `hi+lo` 2-plane Cube subnormal FTZ below `|x| < 0.125`, and silent no-op `PipeBarrier<PIPE_MTE2/MTE3>()` in custom Pure-CCE wrappers.
