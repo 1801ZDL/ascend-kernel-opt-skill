@@ -4,6 +4,9 @@ All notable changes to `ascend-kernel-opt-skill` will be documented in this file
 
 ## [Unreleased]
 
+- Distilled `dav-c310-vec` 256B `vscatter` 128B half-beat First-Lane-Wins & UB store-reordering hazard (2026-12-31 curation):
+  - `references/05-pitfalls-and-sync-rules.md` (Pitfall #38): 256B `vscatter` intra-half First-Lane-Wins arbitration and back-to-back UB store-queue reordering under duplicate-index LWW semantics (zero-stall exact LWW via half-vector XOR rank reversal + single-`vscatter` sub-step loop), plus high-level `asc_load_l2_cache_mode::NOTALLOC_DROP` (`lmode=6`) alias cross-reference to Pitfall #33.
+
 - Distilled 4 silicon-verified `dav-3510` UB conflict-reduction, Page-0 `cold`-stub, `WMode=1` 128B-hang guard, and `VF0 @ 0x0800` L1I laws (2026-12-30 curation):
   - `references/04-optimization-patterns.md` (Pattern 16): 4-row in-order register forwarding (`-75%` `VST_VLD` barriers, up to `2.37×`), 2-round SIMT tournament owner-election (`~1.62×` over UB `atomicAdd` ceiling), and `__attribute__((cold))` on loop-free scalar entry stubs to pull `HotVf` onto Page-0.
   - `references/05-pitfalls-and-sync-rules.md` (Pitfall #37): MTE3 `WMode=1` hardware hang on non-128B-aligned destination or prime-sized tail length (strict `(((uintptr_t)dst | len_b) & 127u) == 0u` guard), `VF0 @ 0x0800` L1I set-conflict avoidance, and `< 3 µs` micro-kernel explicit `DCCI` / multi-cluster fanout guards.
