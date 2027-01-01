@@ -233,3 +233,16 @@
 - **256B `vscatter` 在重复索引覆写（LWW）下存在双重静默错数陷阱**：在 `dav-c310-vec` 上，256B `vscatter` 按两个 128B 半拍执行，半拍内同地址冲突采用 **First-Lane-Wins** 仲裁（而非高 lane 覆盖低 lane），且背靠背发射的多条 `vscatter` 可能在 UB 写队列中乱序。
 - **零停顿精确 LWW 解法**：当目标地址可能存在重复索引（尤其块宽超过单 128B 拍：`> 128` 个 16b 元素或 `> 64` 个 32b 元素）且语义为覆盖写（LWW）时，采用 **半拍 XOR rank 反转 + 单 `vscatter` 子步循环** 即可实现 100% 精确 LWW 且零 `VST_VST` 屏障开销（若索引严格无重复或做可交换归约则无需反转）。
 - *(注：与坑 33 `rmode=6u` 同源，高层枚举 `asc_load_l2_cache_mode::NOTALLOC_DROP` (`lmode=6`) 同样会在不回写 HBM 的情况下直接丢弃脏 L2 输入行，外部输入张量一律改用 `NOTALLOC_KEEP` (`lmode=4`)。)*
+
+---
+
+### 坑 39：冷 L2 下 `dav-3510 (0x9a0000)` `.ascend.meta` 税、Warm-L2 Pure-RT 幻觉、14 核轮转混叠与 `ffts_cross_core_sync > 62` 死锁
+
+- **`< 2 µs` 微核在冷 L2 ACL 环境下忌切 `bisheng --npu-arch=dav-3510 (0x9a0000)` 且严禁同进程混用 ACL/RT 或 `PF=0/1`**：
+  - 在每步 `>= 192 MiB` ACL 冷 L2 冲刷下，`dav-3510`（`0x9a0000`）因 `.ascend.meta` 派发比 `ccec`（`0x990000`）+ 统一 ACL HostArgs（CANN `>= 9.2` 用 `PF=1`，`< 9.2` 用 `PF=0`）多出 `+200–428 ns` 启动税；同进程混用 Pure-RT 与 ACL 或混用 `PF=0/1` 会在 CANN 9.2.0 上触发 `25–650 µs` 切换毛刺。
+  - **Warm-L2 幻觉警示**：Pure-RT + L2 分配提示（`l0s1`）在小形状 Warm-L2 下常显得更快，但在真实 `>= 192 MiB` 冷 L2 下反而输给统一 ACL + `NOTALLOC_KEEP`/`NOTALLOC_CLEAN`（`l4s4`），必须以真冷 L2 ABBA 裁决。
+- **1-Block AIV 微核 14 核硬件环轮转测量混叠**：
+  - 单块（`1-block`）AIV 微核在硬件上按 **14 核环**（`7` 快核 + `7` 慢核，`~0.125 µs` NoC 跳数差）轮转派发；若评测重复次数不是 `14` 的整数倍会产生系统性偏差，单块微基准应固定 `reps = 14 * k`（`warm = 0`）。
+- **`>= 64`-AIV 芯片上 `ffts_cross_core_sync` 严格封顶 `<= 62` 块 & `vlds` 扩宽禁 `UNPK_B32`**：
+  - 即使在 `64V`/`72V` 芯片上，使用 `ffts_cross_core_sync` 的网格也**严禁超过 `64` 块**（实测触发 `507014/507034` 硬件死锁，安全上限为 `62` 块）。
+  - FP16→FP32 的 `vlds` 扩宽**严禁使用 `UNPK_B32`**，必须改用 `UNPK_B16` + `vcvt PART_EVEN MODE_ZEROING`。

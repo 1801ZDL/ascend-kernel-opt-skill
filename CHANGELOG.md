@@ -4,6 +4,10 @@ All notable changes to `ascend-kernel-opt-skill` will be documented in this file
 
 ## [Unreleased]
 
+- Distilled 6 silicon-verified `dav-3510` Pure-Cube Page-0, SIMT single-buffering, unified ACL HostArgs, 14-core ring aliasing, and `ffts_cross_core_sync` grid-cap laws (2027-01-01 curation):
+  - `references/04-optimization-patterns.md` (Pattern 17): `< 22 KiB` pure `__cube__` Dual-L0C Page-0 rescue over `__mix__(1,2)` (`-0.8..3.5 µs` launch/sync floor) + exact `K`-divisor prefetch + overlapped `L0C->UB->AIV` aligned drain (`-3..7 µs`), `SINGLE_Y` output single-buffering for `3×–5×` larger SIMT tile batch when `vec/simt > 0.85` & `mte3 < 0.08`, and `< 20 KiB` zero-spill (`[X30]=0`) Page-0 extraction + zero-`SyncAll` at `K <= 128`.
+  - `references/05-pitfalls-and-sync-rules.md` (Pitfall #39): `< 2 µs` `dav-3510 (0x9a0000)` `.ascend.meta` `+200–428 ns` dispatch tax vs unified `ccec (0x990000)` + ACL HostArgs (`PF=1/0`), ACL/RT & `PF=0/1` mixing `25–650 µs` stalls + Warm-L2 Pure-RT mirage, 1-block AIV 14-core hardware ring aliasing (`reps = 14*k`), `ffts_cross_core_sync` `<= 62`-block deadlock cap on `>= 64`-AIV chips, and `UNPK_B32` FP16→FP32 widening trap.
+
 - Distilled `dav-c310-vec` 256B `vscatter` 128B half-beat First-Lane-Wins & UB store-reordering hazard (2026-12-31 curation):
   - `references/05-pitfalls-and-sync-rules.md` (Pitfall #38): 256B `vscatter` intra-half First-Lane-Wins arbitration and back-to-back UB store-queue reordering under duplicate-index LWW semantics (zero-stall exact LWW via half-vector XOR rank reversal + single-`vscatter` sub-step loop), plus high-level `asc_load_l2_cache_mode::NOTALLOC_DROP` (`lmode=6`) alias cross-reference to Pitfall #33.
 
