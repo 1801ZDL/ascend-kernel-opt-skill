@@ -246,3 +246,15 @@
 - **`>= 64`-AIV 芯片上 `ffts_cross_core_sync` 严格封顶 `<= 62` 块 & `vlds` 扩宽禁 `UNPK_B32`**：
   - 即使在 `64V`/`72V` 芯片上，使用 `ffts_cross_core_sync` 的网格也**严禁超过 `64` 块**（实测触发 `507014/507034` 硬件死锁，安全上限为 `62` 块）。
   - FP16→FP32 的 `vlds` 扩宽**严禁使用 `UNPK_B32`**，必须改用 `UNPK_B16` + `vcvt PART_EVEN MODE_ZEROING`。
+
+---
+
+### 坑 40：`cp312` `torch_npu` 旧 `acl_rt.h` 遮蔽、无 DCCI 双峰抖动、Pure-AIC 标量 `dcci+dsb` 与 `300+ KiB` 胖包污染
+
+- **`cp312` 双 ABI 构建 Unified ACL HostArgs 遭遇 `torch_npu` 捆绑旧 `acl_rt.h` 头文件遮蔽**：
+  - 在 `cp312` 下调用 `aclrtLaunchKernelWithHostArgs` 时，若编译选项把 `torch_npu` include 目录排在 CANN 之前，或在源码中先 `#include <torch/...>` 再 `#include <acl/acl.h>`，会被 `torch_npu` 捆绑的旧版 `acl_rt.h` 遮蔽导致编译/链接失败；必须保证 **CANN include 路径优先且 `#include <acl/acl.h>` 置于一切 `torch`/`torch_npu` 头文件之前**。
+- **短/中 Cube/MIX 核禁用 DCCI 触发双峰 State-B 毛刺 & Pure-AIC 标量 `GM+dcci+dsb` 慢 `~50×`**：
+  - 对部分短/中 Cube/MIX 核，开启 `--cce-no-dcache-flush` 会引入 `0.5–0.9 µs` 双峰 State-B 停顿，恢复默认异步 DCCI 即可消除；同时每通道 scale 打包严禁用 Pure-AIC 标量 `GM + dcci + dsb`（`~46 ns/elem` BIU 串行化）替代 `__mix__(1,2)` AIV SIMD（慢约 `50×`）。
+- **精确 FP32 SiLU 勿尝试 `vrec`/`vrsqrt` & 严禁向 `300+ KiB` 胖包追加 `< 5 µs` 短核**：
+  - `dav-3510` 缺少精确 FP32 SiLU 所需的 `vrec`/`vrsqrt` 指令，应使用 2 级 `VLOOPV2_V310` 软件流水隐藏 `VEXP.f32`（15 指令）与 `VDIV.f32`（13 指令）延迟，勿退化为 FP16 SFU。
+  - 严禁把 `< 5 µs` 短核追加进 `300+ KiB` 大 `.so` 胖包（会给同包兄弟核带来 `+0.08–0.23 µs` 冷 L1I 回退），应隔离到独立 `< 32 KiB` Page-0 `.so`。
